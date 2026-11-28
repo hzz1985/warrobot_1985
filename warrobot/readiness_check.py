@@ -42,6 +42,9 @@ NODE = r"C:\Program Files\nodejs\node.exe"
 PY = sys.executable
 
 OUT = STATE / "readiness.json"
+# F3/War2 (Hark 2026-11-28): in fund mode the drill uses the F3 plan targets (state/fund_plan.json) with
+# their resolved ISIN, adds a plan/planned-orders line, and checks the fund jobs in scheduler.py.
+import fund_checks as FC  # noqa: E402
 
 
 def _pm2() -> dict:
@@ -72,6 +75,11 @@ def _json_tail(text: str) -> dict:
 
 
 def _candidates(n: int) -> list[dict]:
+    if FC.fund_mode():
+        rows = []
+        for t in FC.targets()[:n]:
+            rows.append({"symbol": t["symbol"], "close": t["close"], "isin": FC.resolve_isin(t["symbol"])})
+        return rows
     import csv
     rows = []
     with (STATE / "candidates.csv").open(encoding="utf-8-sig") as fh:
@@ -167,6 +175,15 @@ def main() -> int:
                 msg = str(exc)[:80]
         add(f"تمرین bind {sym}", bool(bound), bound[:120] or msg)
 
+    # 6) F3 plan + the orders it would send now (no browser, no order)
+    if FC.fund_mode():
+        ps = FC.plan_summary()
+        add("برنامهٔ " + FC.label(), ps["ok"],
+            f"{ps['n_targets']} هدف · {ps['action']} · at={ps['at']}" + (f" · {ps['problems']}" if ps["problems"] else ""))
+        po = FC.planned_orders(timeout=300)
+        add("سفارش‌های برنامه‌ریزی‌شده (plan-only)", bool(po.get("ok")),
+            FC.orders_summary(po.get("plan") or {}) if po.get("ok") else f"rc={po.get('rc')} {po.get('err')}")
+
     # 6) sells due
     try:
         p = subprocess.run([PY, str(BASE / "lot_exits.py"), "--dry"], cwd=str(BASE),
@@ -184,6 +201,8 @@ def main() -> int:
         sch = (BASE / "scheduler.py").read_text(encoding="utf-8")
         jobs = ["order", "lotsell", "preexit", "ordermon", "truth", "pwreset",
                 "preopen_cleanup", "login"]
+        if FC.fund_mode():
+            jobs = ["morning_orders", "fund_orders", "fund_live", "session_keeper", "ordermon", "truth"]
         missing = [j for j in jobs if j not in sch]
         add("زمان‌بند", not missing, "همهٔ کارهای صبح موجود" if not missing else missing)
     except Exception as exc:

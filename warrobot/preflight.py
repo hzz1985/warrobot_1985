@@ -41,6 +41,9 @@ def _clear_lock() -> None:
 PW = BASE / "pw"
 OUT = BASE / "state" / "preflight.json"
 CAND = BASE / "state" / "candidates.csv"
+# F3/War2 (Hark 2026-11-28): in fund mode the candidates are the F3 plan targets (state/fund_plan.json) and a
+# planned افران-excess / War2-stop sale counts as funding (fund_orders sells first, then buys).
+import fund_checks as FC  # noqa: E402
 
 
 def _run_json(script: str, timeout: int) -> dict:
@@ -75,6 +78,9 @@ def _open_orders(broker: dict) -> list:
 
 
 def _candidates() -> list:
+    if FC.fund_mode():
+        return [{"symbol": t["symbol"], "isin": (i := FC.resolve_isin(t["symbol"])), "ok": bool(i)}
+                for t in FC.targets()]
     if not CAND.exists():
         return []
     import tsetmc as api
@@ -106,7 +112,18 @@ def main() -> int:
     out["candidates"] = _candidates()
     out["buying_power"] = out["free_balance"]
     out["candidate_list_ok"] = bool(out["candidates"]) and all(c["ok"] for c in out["candidates"])
-    out["ready"] = (bool(out["login"].get("ok")) and out["free_balance"] > 5_000_000
+    funded = out["free_balance"] > 5_000_000
+    if FC.fund_mode():
+        ps = FC.plan_summary()
+        po = FC.planned_orders(timeout=300)
+        p = po.get("plan") or {}
+        out["strategy"] = "fund"
+        out["plan"] = {k: ps[k] for k in ("ok", "at", "action", "n_targets", "problems")}
+        out["planned_sells"] = [(x.get("symbol"), x.get("qty")) for x in FC.sells_of(p)]
+        out["planned_buys"] = [(x.get("symbol"), x.get("qty")) for x in p.get("buys") or []]
+        out["candidate_list_ok"] = out["candidate_list_ok"] and ps["ok"]
+        funded = funded or bool(out["planned_sells"])
+    out["ready"] = (bool(out["login"].get("ok")) and funded
                     and out["candidate_list_ok"])
     if not out["candidate_list_ok"]:
         out["blocking_reason"] = "invalid or empty candidate list"
