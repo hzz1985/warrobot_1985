@@ -92,8 +92,27 @@ def targets(plan: dict | None = None) -> list[dict]:
         if b.get("symbol") and float(b.get("ref_price") or 0) > 0:
             closes[str(b["symbol"])] = float(b["ref_price"])
     names = [str(s) for s in (plan.get("target") or [])] or [str(b.get("symbol")) for b in plan.get("buys") or []]
-    return [{"symbol": s, "close": closes.get(s, 0.0), "isin": "", "rank": i}
+    if not names:
+        # a "hold" plan (no rebalance session) carries no target: fund_orders.current_target() then buys the
+        # committed target of state/fund_state.json -> the checks must read the same list (Hark fix 2026-11-28 22:50)
+        try:
+            st = json.loads((STATE / "fund_state.json").read_text(encoding="utf-8"))
+            names = [str(s) for s in (st.get("target") or [])]
+        except Exception:
+            names = []
+    rows = [{"symbol": s, "close": closes.get(s, 0.0), "isin": "", "rank": i}
             for i, s in enumerate(names, 1) if s and s not in MANUAL_ONLY]
+    for r in rows:
+        # a committed target name that left ranked_top has no close in the plan: use the same fallback as
+        # fund_orders._ref_close (price_discovery.last_trade -> yesterday / close)  (Hark fix 2026-11-28)
+        if not r["close"]:
+            try:
+                import price_discovery as pdsc
+                lt = pdsc.last_trade(r["symbol"]) or {}
+                r["close"] = float(lt.get("yesterday") or lt.get("close") or 0)
+            except Exception:
+                pass
+    return rows
 
 
 def plan_summary(plan: dict | None = None) -> dict:

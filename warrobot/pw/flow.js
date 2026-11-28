@@ -201,16 +201,49 @@ function solve(uri) {
     .replace(/[ي]/g, "ی").replace(/[ك]/g, "ک")
     .replace(/\s+/g, " ").trim();
 
+  // Hark fix 2026-11-28: the broker's symbol box (angucomplete) searches on KEYUP. Playwright's
+  // keyboard.type() sends Persian letters as insertText (no keydown/keyup) -> no suggestion list ->
+  // bind failed. Real key events via CDP Input.dispatchKeyEvent make the list appear.
+  let _cdp = null;
+  async function typeKeys(text) {
+    try {
+      if (!_cdp) _cdp = await page.context().newCDPSession(page);
+      for (const ch of String(text)) {
+        await _cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: ch, text: ch, unmodifiedText: ch });
+        await _cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: ch });
+        await page.waitForTimeout(90);
+      }
+      return true;
+    } catch (e) {
+      out.type_err = String(e).slice(0, 120);
+      await page.keyboard.type(text, { delay: 90 });   // old path as a fallback
+      return false;
+    }
+  }
   async function typeSymbol() {
     const box2 = page.locator("#txt_search:visible").first();
     await box2.scrollIntoViewIfNeeded().catch(() => {});
     await box2.click({ timeout: 15000 }).catch(() => {});
     await box2.fill("").catch(() => {});
-    await page.keyboard.type(symbol, { delay: 90 });
+    await typeKeys(symbol);
     await page.waitForTimeout(2200);
   }
 
   async function clickSuggestion() {
+    // Hark fix 2026-11-28: each suggestion row carries isin="..." -> pick the row of OUR isin
+    // (e.g. «فگستر» lists فگستر1 IRO3IZIZ0001, فگستر3 IRO3IZIZ0003, فگسترح1 IRR3IZIZ0101).
+    if (isin) {
+      const byIsin = await page.evaluate((isin) => {
+        const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+        const rows = Array.from(document.querySelectorAll("[isin]")).filter(vis);
+        const el = rows.find((r) => String(r.getAttribute("isin") || "").trim() === isin);
+        if (!el) return { clicked: false, isin_rows: rows.map((r) => r.getAttribute("isin")).slice(0, 8) };
+        ["mousedown", "mouseup", "click"].forEach((ev) =>
+          el.dispatchEvent(new MouseEvent(ev, { bubbles: true, cancelable: true, view: window })));
+        return { clicked: true, by: "isin", matched: String(el.getAttribute("symbol") || "").slice(0, 40) };
+      }, isin);
+      if (byIsin.clicked || (byIsin.isin_rows || []).length) return byIsin;   // rows shown but not ours -> do not guess
+    }
     return await page.evaluate((sym) => {
       const norm = (t) => String(t || "")
     .replace(/[\u200c\u200f\u200e\u00a0]/g, "")

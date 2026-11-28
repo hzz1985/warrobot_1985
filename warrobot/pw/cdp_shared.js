@@ -157,6 +157,29 @@ function pickMainPage(ctx) {
       || pages[0] || null;
 }
 
+// Hark fix 2026-11-28 (watchlist_tab_not_opened): scripts that drive the trading UI (golden-layout
+// tabs «دیده بان», order ticket) need the trading page (/ = /Home/Default/page-1). pnl/data agents run
+// advanced_portfolio_values.js, which CLICKS to /Home/RealtimePortfolioAdvanced and leaves the shared tab
+// there; the guard below then turned flow.js's goto("/") into a no-op, so every order on 2026-11-28 failed.
+// For the UI scripts listed here a goto to the broker root from a NON-trading page now really navigates
+// home (a same-session page load, exactly what the portfolio click already does all day; the session
+// survived dozens of them on 2026-11-28). Rollback switch: WARROBOT_HOME_RETURN=0.
+const HOME_RETURN_SCRIPTS = (process.env.WARROBOT_HOME_RETURN_SCRIPTS ||
+  "flow.js,run_order.js,order.js,order2.js,order3.js,cancel_menu.js,cancel_order.js,cancel_delete.js")
+  .split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+function brokerPath(u) {
+  try { return new URL(String(u)).pathname.replace(/\/+$/, "").toLowerCase(); } catch (e) { return null; }
+}
+function isBrokerRoot(u) { return isBrokerUrl(u) && brokerPath(u) === ""; }
+function isTradingPage(u) {
+  const p = brokerPath(u);
+  return p === null || p === "" || p.startsWith("/home/default") || p.startsWith("/home/index");
+}
+function homeReturnWanted() {
+  if (process.env.WARROBOT_HOME_RETURN === "0") return false;
+  return HOME_RETURN_SCRIPTS.includes(path.basename(process.argv[1] || "").toLowerCase());
+}
+
 function wrapPage(page) {
   if (!page || page.__warrobotWrapped) return page;
   const origGoto = page.goto.bind(page);
@@ -164,11 +187,19 @@ function wrapPage(page) {
     const cur = page.url();
     // never navigate an authenticated broker tab (that drops the session)
     if (isBrokerUrl(url) && isBrokerUrl(cur) && !isLoginUrl(cur)) {
+      if (isBrokerRoot(url) && !isTradingPage(cur) && homeReturnWanted()) {
+        logEvent("goto_home_from_subpage", { url, cur });
+        const r = await origGoto(url, opts);
+        await page.waitForSelector("span.lm_title", { timeout: 20000 }).catch(() => {});
+        logEvent("home_returned", { url: page.url() });
+        return r;
+      }
       logEvent("goto_skipped", { url, cur });
       return null;
     }
     return origGoto(url, opts);
   };
+  page.__warrobotOrigGoto = origGoto;   // explicit bypass (keepalive.js re-login on a dead session)
   const origClose = page.close.bind(page);
   page.close = async () => { logEvent("main_page_close_ignored"); };
   page.__warrobotOrigClose = origClose;

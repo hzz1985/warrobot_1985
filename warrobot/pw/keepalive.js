@@ -65,9 +65,19 @@ function solve(uri) {
           out.reason = gate.reason;
         } else {
           if (!(await SESSION.needLogin(page))) {
-            // dead session on an app page: reloading it is safe now (nothing to lose)
-            await page.goto("https://online.meibours.ir/", { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
+            // dead session on an app page: reloading it is safe now (nothing to lose).
+            // Hark fix 2026-11-28: page.goto is neutralised by cdp_shared.js on an app page
+            // (goto_skipped 07:50-08:34 on 2026-11-28, no login for 44 min) -> use the real goto,
+            // and if the broker does not redirect to its login form, open the login page directly.
+            const hardOut = p.status === 401 || p.status === 403;   // only a real auth failure forces it
+            const realGoto = (hardOut && page.__warrobotOrigGoto) || page.goto.bind(page);
+            SESSION.logEvent("keepalive_force_reload", { cur: page.url(), api: p.status });
+            await realGoto("https://online.meibours.ir/", { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
             await page.waitForTimeout(3000);
+            if (hardOut && !(await SESSION.needLogin(page))) {
+              await realGoto("https://online.meibours.ir/Account/Login", { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
+              await page.waitForTimeout(3000);
+            }
           }
           if (await SESSION.needLogin(page)) {
             SESSION.noteLogin();
