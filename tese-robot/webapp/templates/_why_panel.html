@@ -1,0 +1,160 @@
+{# ================= «چرا خریدیم» — why each BOUGHT War2 stock was selected (Hark 2026-11-29, read-only) ================= #}
+<style>
+  .why-list{display:flex;flex-direction:column;gap:10px}
+  .why-card{overflow:hidden;transition:box-shadow .25s ease}
+  .why-card.open{box-shadow:0 6px 22px rgba(15,23,42,.10)}
+  .why-head{all:unset;box-sizing:border-box;display:flex;align-items:center;gap:12px;width:100%;padding:14px 16px;
+            cursor:pointer;-webkit-tap-highlight-color:transparent;touch-action:manipulation;min-height:56px}
+  .why-head:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;border-radius:var(--radius)}
+  .why-head:active{background:var(--accent-soft)}
+  .why-sym{font-size:1.12rem;font-weight:800;line-height:1.2}
+  .why-sub{display:block;font-size:.78rem;color:var(--muted);margin-top:3px;line-height:1.5}
+  .why-main{flex:1;min-width:0}
+  .why-badges{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+  .why-pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:.76rem;white-space:nowrap;
+            background:var(--accent-soft);color:var(--txt)}
+  .why-pill.pos{background:var(--pos-soft);color:var(--pos)} .why-pill.neg{background:var(--neg-soft);color:var(--neg)}
+  .why-chev{flex:0 0 auto;width:30px;height:30px;border-radius:50%;display:grid;place-items:center;background:var(--accent-soft);
+            color:var(--accent);transition:transform .32s cubic-bezier(.2,.7,.2,1)}
+  .why-chev svg{width:18px;height:18px}
+  .why-card.open .why-chev{transform:rotate(180deg)}
+  /* accordion: grid 0fr -> 1fr animates the real content height (Chrome/Android 107+); fade + slide on top */
+  .why-body{display:grid;grid-template-rows:0fr;opacity:0;transition:grid-template-rows .38s cubic-bezier(.2,.7,.2,1),opacity .3s ease}
+  .why-card.open .why-body{grid-template-rows:1fr;opacity:1}
+  .why-inner{min-height:0;overflow:hidden}
+  .why-pad{padding:2px 16px 16px;transform:translateY(-6px);transition:transform .38s cubic-bezier(.2,.7,.2,1)}
+  .why-card.open .why-pad{transform:none}
+  .why-noanim .why-body,.why-noanim .why-pad,.why-noanim .why-chev{transition:none!important}
+  .why-kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:6px 0 12px}
+  .why-kv div{background:var(--bg);border:1px solid var(--line);border-radius:var(--radius-sm,10px);padding:8px 10px}
+  .why-kv .l{display:block;font-size:.74rem;color:var(--muted)} .why-kv b{font-variant-numeric:tabular-nums}
+  .why-sec{margin:14px 0 6px;font-size:.92rem;font-weight:800}
+  .why-r{border-inline-start:3px solid var(--pos);padding:6px 10px 6px 4px;margin:8px 0;background:var(--bg);
+         border-radius:0 8px 8px 0}
+  .why-r.bad{border-inline-start-color:var(--neg)}
+  .why-r h4{margin:0 0 4px;font-size:.9rem}
+  .why-r p{margin:2px 0;font-size:.86rem;line-height:1.85}
+  .why-cmp{width:100%;border-collapse:collapse;font-size:.84rem}
+  .why-cmp th,.why-cmp td{padding:6px 6px;border-bottom:1px dashed var(--line);text-align:right}
+  .why-cmp th{color:var(--muted);font-weight:600} .why-cmp td.n{font-variant-numeric:tabular-nums;white-space:nowrap}
+  .why-src{font-size:.76rem;color:var(--muted);margin-top:10px;line-height:1.7}
+  .why-empty{padding:28px 18px;text-align:center}
+  .why-empty .ic{font-size:2rem;display:block;margin-bottom:6px}
+  .why-empty p{margin:4px 0;color:var(--muted);font-size:.88rem;line-height:1.8}
+  .why-empty b.big{display:block;font-size:1.02rem;color:var(--txt);margin-bottom:4px}
+  @media (max-width:560px){.why-head{padding:12px}.why-pad{padding:2px 12px 14px}.why-badges{display:none}
+    .why-kv{grid-template-columns:1fr 1fr}}
+  @media (prefers-reduced-motion:reduce){.why-body,.why-pad,.why-chev{transition:none!important}}
+</style>
+{% set W = why or {} %}
+<section class="panel" id="why">
+  <h2 style="margin-top:4px">چرا خریدیم — دلایل انتخاب سهم‌های خریده‌شدهٔ استراتژی</h2>
+  <p class="note">فقط سهم‌های War2 / F3_QVGM که واقعاً در سبد هستند (کاندیداهای خریده‌نشده، افران، خساپا و آباد اینجا نیستند).
+     روی هر کارت بزنید تا جزئیات باز شود.</p>
+
+  {% if W.error and not W.cards %}
+  <div class="empty">خواندن داده‌های این تب ممکن نشد: {{ W.error }}</div>
+  {% elif not W.cards %}
+  <div class="card why-empty">
+    <span class="ic">⏳</span>
+    <b class="big">هنوز سهمی از استراتژی خریده نشده</b>
+    {% if W.open_buys %}
+    <p>سفارش {{ W.open_names }} در صف است{% for o in W.open_buys %}{% if o.fa %} — {{ o.symbol }}: {{ o.fa }}{% endif %}{% endfor %}.</p>
+    {% else %}
+    <p>سفارش باز استراتژی در صف دیده نشد.</p>
+    {% endif %}
+    <p>به محض این‌که اولین سهم در پرتفوی کارگزار دیده شود، کارتش با همهٔ دلایل انتخاب (E/P، رشد EPS، ROE، مومنتوم، نقدشوندگی، رتبه و حد ضرر) اینجا می‌آید.</p>
+    {% if W.pos_at %}<p class="f3-ro">آخرین پرتفوی خوانده‌شده: <bdi>{{ W.pos_at }}</bdi></p>{% endif %}
+  </div>
+  {% else %}
+  {% if W.refreshing %}<p class="note">در حال محاسبهٔ دوبارهٔ رتبه‌بندی از کش ربات… (چند ثانیه؛ صفحه خودکار نو می‌شود)</p>{% endif %}
+  <div class="why-list">
+    {% for c in W.cards %}
+    {% set F = c.fa %}
+    <div class="card why-card" data-sym="{{ c.symbol }}">
+      <button class="why-head" type="button" aria-expanded="false" aria-controls="why-b-{{ loop.index }}">
+        <span class="why-main">
+          <span class="why-sym">{{ c.symbol }}</span>
+          <span class="why-sub">رتبهٔ انتخاب {{ F.rank_sel }}، امروز {{ F.rank_now }} از {{ F.n_now }} | {{ F.qty }} سهم، {{ F.value }} | سود/زیان <bdi>{{ F.pnl }}</bdi></span>
+        </span>
+        <span class="why-badges">
+          <span class="why-pill {{ 'pos' if (c.pnl_pct or 0) >= 0 else 'neg' }}"><bdi>{{ F.pnl }}</bdi></span>
+          {% if c.now_out_fa %}<span class="why-pill">بدون رتبهٔ امروز</span>
+          {% else %}<span class="why-pill {{ 'pos' if c.hold_ok else 'neg' }}">{{ 'در بافر نگهداری' if c.hold_ok else 'خارج از بافر ' ~ F.buffer }}</span>{% endif %}
+        </span>
+        <span class="why-chev" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></span>
+      </button>
+      <div class="why-body" id="why-b-{{ loop.index }}" role="region">
+        <div class="why-inner"><div class="why-pad">
+          <div class="why-sec">خرید و حد ضرر War2</div>
+          <div class="why-kv">
+            <div><span class="l">خرید</span><b>{{ c.buy_at_fa or '—' }}</b>{% if c.buy_reason %}<span class="l">{{ c.buy_reason }}</span>{% endif %}</div>
+            <div><span class="l">میانگین خرید کارگزار</span><b>{{ F.avg }}</b> <span class="l">ریال</span></div>
+            <div><span class="l">بهای تمام‌شده (×۱٫۰۰۳۷۱۲ کارمزد)</span><b>{{ F.cost }}</b> <span class="l">ریال</span></div>
+            <div><span class="l">حد ضرر {{ F.stop_pct }} (بهای تمام‌شده × {{ '۰٫۸۵' if c.stop_pct == 15 else '(۱−حد)' }})</span><b>{{ F.stop if c.stop_active else 'خاموش' }}</b> <span class="l">ریال</span></div>
+            <div><span class="l">قیمت فعلی</span><b>{{ F.price }}</b> <span class="l">فاصله تا حد ضرر {{ F.stop_dist }}</span></div>
+            <div><span class="l">ری‌بالانس</span><b>جلسهٔ {{ c.sel_session_fa }}</b><span class="l">{{ F.reb_since }} از {{ F.reb_of }} جلسه گذشته، {{ F.reb_left }} جلسه مانده</span></div>
+          </div>
+
+          <div class="why-sec">چرا انتخاب شد (جلسهٔ انتخاب {{ c.sel_session_fa }})</div>
+          {% for r in c.reasons %}
+          <div class="why-r {{ '' if r.ok else 'bad' }}"><h4>{{ r.title }}</h4>{% for l in r.lines %}<p>{{ l }}</p>{% endfor %}</div>
+          {% else %}
+          <div class="empty">داده‌ای برای بازسازی دلایل این سهم پیدا نشد.</div>
+          {% endfor %}
+          <div class="why-r {{ '' if c.hold_ok else 'bad' }}"><h4>قاعدهٔ نگهداری</h4>
+            {% if c.now_out_fa %}<p>امروز ({{ c.now_session_fa }}) در رتبه‌بندی نیامد: {{ c.now_out_fa }}. تصمیم نگه‌داشتن/فروش فقط در ری‌بالانس بعدی
+               ({{ F.reb_left }} جلسه دیگر) گرفته می‌شود؛ ربات سهمی را که آن شب داده ندارد کورکورانه نمی‌فروشد. حد ضرر War2 هر شب روی قیمت پایانی داوری می‌شود.</p>
+            {% else %}
+            <p>امروز ({{ c.now_session_fa }}) رتبهٔ {{ F.rank_now }} از {{ F.n_now }}؛ تا وقتی رتبه ≤ {{ F.buffer }} بماند در ری‌بالانس بعدی فروخته نمی‌شود
+               {{ '— شرط برقرار است.' if c.hold_ok else '— الان بیرون از بافر است؛ اگر تا ری‌بالانس بعد برنگردد فروخته می‌شود.' }}
+               جدا از آن، حد ضرر War2 هر شب روی قیمت پایانی داوری می‌شود.</p>{% endif %}</div>
+
+          <div class="why-sec">مقایسه: هنگام انتخاب ← امروز</div>
+          <div class="table-wrap"><table class="why-cmp">
+            <tr><th>شاخص</th><th>جلسهٔ انتخاب</th><th>امروز</th></tr>
+            {% for x in c.compare %}<tr><td>{{ x.label }}</td><td class="n"><bdi>{{ x.sel }}</bdi></td><td class="n"><bdi>{{ x.now }}</bdi></td></tr>{% endfor %}
+          </table></div>
+          <p class="why-src">
+            {% if c.sel_src == 'frozen' %}دلایل: عکس ثبت‌شده هنگام خرید ({{ F.frozen_at }}) — رتبه‌بندی نقطه‌ای جلسهٔ {{ c.sel_session_fa }}؛ بعداً تغییر نمی‌کند.
+            {% elif c.sel_src == 'reconstructed' %}دلایل: بازسازی نقطه‌ای رتبه‌بندی جلسهٔ {{ c.sel_session_fa }} از کش ربات (فقط گزارش‌هایی که تا آن روز منتشر شده بودند).
+            {% else %}دلایل جلسهٔ انتخاب در دسترس نیست؛ ستون «امروز» از رتبه‌بندی فعلی است.{% endif %}
+            {% if c.not_in_mw %}<br>توجه: {{ c.symbol }} امروز در دیده‌بان بازار TSETMC (جهان رتبه‌بندی ربات) نبود؛ برای این توضیح، سابقهٔ قیمتش از کش ربات اضافه شد.{% endif %}
+            منبع: قیمت‌ها TSETMC، EPS و ROE رهآورد۳۶۵ (کش fund_cache ربات)، پرتفوی کارگزار <bdi>{{ W.pos_at }}</bdi>، محاسبه <bdi>{{ W.computed_at }}</bdi>
+          </p>
+        </div></div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>
+<script>
+/* «چرا خریدیم» accordion — tap a card to expand; open cards survive the 60 s auto-refresh */
+(function () {
+  var KEY = 'wrWhyOpen', open = {};
+  try { open = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) { open = {}; }
+  var list = document.querySelector('#why .why-list');
+  if (!list) return;
+  list.classList.add('why-noanim');
+  list.querySelectorAll('.why-card').forEach(function (card) {
+    var btn = card.querySelector('.why-head');
+    function set(on) {
+      card.classList.toggle('open', on);
+      btn.setAttribute('aria-expanded', on ? 'true' : 'false');
+    }
+    if (open[card.dataset.sym]) set(true);
+    btn.addEventListener('click', function () {
+      var on = !card.classList.contains('open');
+      set(on);
+      if (on) open[card.dataset.sym] = 1; else delete open[card.dataset.sym];
+      try { localStorage.setItem(KEY, JSON.stringify(open)); } catch (e) {}
+      if (on) setTimeout(function () {
+        var r = card.getBoundingClientRect();
+        if (r.top < 70) window.scrollBy({top: r.top - 80, behavior: 'smooth'});
+      }, 400);
+    });
+  });
+  requestAnimationFrame(function () { requestAnimationFrame(function () { list.classList.remove('why-noanim'); }); });
+})();
+</script>

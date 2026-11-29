@@ -73,18 +73,18 @@
 <nav class="tabs-wrap" aria-label="بخش‌ها">
   <div class="tabs" role="tablist">
     <button class="tab active" data-tab="f3" type="button">{{ (f3 or {}).name or 'War2' }} زنده{% if (f3 or {}).picks %}<span class="cnt">{{ f3.picks|length }}</span>{% endif %}</button>
+    <button class="tab" data-tab="why" type="button">چرا خریدیم{% if (why or {}).cards %}<span class="cnt">{{ why.cards|length }}</span>{% endif %}</button>
     <button class="tab" data-tab="overview" type="button">نمای کلی</button>
     <button class="tab" data-tab="orders" type="button">سفارش‌ها</button>
     <button class="tab" data-tab="journal" type="button">ژورنال</button>
     <button class="tab" data-tab="report" type="button">گزارش</button>
     <button class="tab" data-tab="agents" type="button">ایجنت‌ها</button>
-    <button class="tab" data-tab="v3archive" type="button">آرشیو V3</button>
-    <button class="tab" data-tab="export" type="button">DeepSeekExport{% if exports %}<span class="cnt">{{ exports|length }}</span>{% endif %}</button>
   </div>
 </nav>
 
 <main>
 {% include "_f3_panel.html" %}
+{% include "_why_panel.html" %}
 
 <!-- ================= OVERVIEW ================= -->
 <section class="panel" id="overview">
@@ -235,152 +235,6 @@
       {% else %}<div class="empty">برنامهٔ War2 در دسترس نیست.</div>{% endif %}
     </div>
   </div>
-</section>
-
-<!-- ================= V3 ARCHIVE ================= -->
-<section class="panel" id="v3archive">
-  <h2 style="margin-top:4px">آرشیو V3 — بایگانی‌شده از ۲۰۲۶-۱۱-۲۶ ۲۳:۱۱</h2>
-  <p class="note">V3 (سیگنال صف خرید سقف، حداکثر ۶ انتخاب در روز، ۱۰ اسلات، حد ضرر ۹٪، خروج زمانی ۱۵ جلسه‌ای) دیگر خرید نمی‌کند.
-     تنها اثر باقی‌ماندهٔ آن، قواعد خروج پوزیشن قدیمی <b>آباد</b> است (حد ضرر ۹٪ و خروج زمانی) که در تب «War2 زنده» نشان داده می‌شود.
-     جدول‌های زیر فقط برای سابقه نگه داشته شده‌اند.</p>
-  <div class="f3-sched" style="display:flex;gap:8px;flex-wrap:wrap">
-    <button class="btn" type="button" data-goto="buy">کاندیدای خرید (اسکن صف سقف V3){% if picks.picks %} · {{ picks.picks|length }}{% endif %}</button>
-    <button class="btn" type="button" data-goto="sell">کاندیدای فروش (حد سود/ضرر و خروج ۱۵ جلسه‌ای V3)</button>
-  </div>
-</section>
-
-<!-- ================= BUY (V3 archive) ================= -->
-<section class="panel" id="buy">
-  <p class="note"><a href="#v3archive" data-goto="v3archive">→ بازگشت به آرشیو V3</a> · این جدول مربوط به V3 بایگانی‌شده است و روی سفارش‌ها اثری ندارد.</p>
-  <div class="kpis minis" style="margin-top:0">
-    <div class="kpi mini"><div class="lbl">پوزیشن‌های باز</div><div class="val">{{ positions|length }} / {{ max_pos }}</div></div>
-    <div class="kpi mini"><div class="lbl">اسلات آزاد</div><div class="val">{{ free_slots }}</div></div>
-    <div class="kpi mini"><div class="lbl">قدرت خرید (نقد)</div><div class="val">{{ rial(balance.cash) }}</div>
-      <div class="sub">ریال · {{ jd(balance.at) }}</div></div>
-    <div class="kpi mini"><div class="lbl">صندوق درآمد ثابت (افران)</div><div class="val">{{ rial(fund.value) }}</div>
-      <div class="sub">{{ '%+.2f'|format(fund.pnl_pct) }}% — جزو پوزیشن‌ها نیست</div></div>
-  </div>
-
-  <h2>کاندیدهای خرید فردا — اسکن شبانه (قفل صف خرید)</h2>
-  <p class="note">ستون «امتیاز» امتیاز رتبه‌بندی است، نه احتمال آماری: ۶ بهترین کاندیدای امشب و ۱ ضعیف‌ترین؛
-     با سقف ۶ جایگاه، امتیاز از ۶ تا ۱ نزول می‌کند. ساخته‌شده: {{ jd(generated) }}</p>
-  {% if picks.picks %}
-  <div class="table-wrap stack">
-  <table class="responsive">
-    <tr class="head"><th>#</th><th>نماد</th><th>امتیاز رتبه</th><th>منبع فیچر</th>
-        <th>قیمت پایانی</th><th>فاصله تا سقف</th><th>قفل امروز</th><th>علت معرفی (BFomul)</th></tr>
-    {% for p in picks.picks %}
-    <tr>
-      <td data-label="رتبه">{{ p.rank }}</td>
-      <td data-label="نماد"><b>{{ p.symbol }}</b></td>
-      <td data-label="امتیاز" class="pos">{{ '%.0f'|format(p.score) }}</td>
-      <td data-label="منبع فیچر">{{ p.feature_source }}{% if p.degraded %} (fallback){% endif %}</td>
-      <td data-label="قیمت پایانی" class="n">{% set close = (price_map.get(p.symbol) or {}).get('close') %}{{ rial(close) if close else '—' }}
-        <small class="src">{{ (price_map.get(p.symbol) or {}).get('session') or '' }}</small></td>
-      <td data-label="فاصله تا سقف" class="n">{{ '%.2f'|format(p.dist_to_ceiling_pct) }}%</td>
-      <td data-label="قفل امروز">{{ 'بله' if p.queue_run_today else 'خیر' }}</td>
-      <td data-label="علت" class="wrap">{{ p.reason or '-' }}</td>
-    </tr>
-    {% endfor %}
-  </table>
-  </div>
-  {% else %}
-  <div class="empty">پیکی برای امروز موجود نیست.</div>
-  {% endif %}
-
-  <p class="note">آخرین به‌روزرسانی سود/زیان: {{ jd(pnl_at) }} ·
-     میانگین خرید = مبنای با کارمزد (همان عددی که کارگزار نشان می‌دهد) ·
-     صفحه هر ۶۰ ثانیه خودکار نو می‌شود.<br>
-     بروزرسانی کارت پرتفوی: {{ jd((webdata.portfolio or {}).get('at')) }} ·
-     سود/زیان: {{ jd((webdata.pnl or {}).get('at')) }} ·
-     فروش‌ها: {{ jd((webdata.sells or {}).get('at')) }} ·
-     موجودی: {{ jd((webdata.balance or {}).get('at')) }}</p>
-
-  {% if positions %}
-  <h2>جدول پوزیشن‌های باز</h2>
-  <div class="table-wrap stack">
-  <table class="responsive">
-    <tr class="head"><th>نماد</th><th>تعداد</th><th>میانگین خرید</th><th>قیمت</th><th>سود/زیان فعلی</th><th>سود/زیان کل</th><th>ارزش</th><th>سهم از سبد</th></tr>
-    {% for p in positions %}
-    <tr>
-      <td data-label="نماد"><b>{{ p.symbol }}</b></td>
-      <td data-label="تعداد" class="n">{{ '{:,.0f}'.format(p.qty) }}</td>
-      <td data-label="میانگین" class="n">{{ rial(p.avg) }}</td>
-      <td data-label="قیمت" class="n">{{ rial(p.price) }}</td>
-      <td data-label="سود/زیان فعلی" class="n {{ pcls(p.pnl_pct) }}">{{ '%+.2f'|format(p.pnl_pct) }}%</td>
-      <td data-label="سود/زیان کل" class="n {{ pcls(p.total_pct) }}">{{ '%+.2f'|format(p.total_pct) }}%
-        <small class="rial">{{ srial(p.total_pnl) }} ریال</small>{% if p.avg_source %}<small class="src"> منبع میانگین: {{ p.avg_source }}</small>{% endif %}</td>
-      <td data-label="ارزش" class="n">{{ rial(p.value) }}</td>
-      <td data-label="سهم از سبد" class="n {{ 'neg' if p.off_balance else '' }}">{{ p.share_pct }}%{% if p.off_balance %} ⚠{% endif %}</td>
-    </tr>
-    {% endfor %}
-  </table>
-  </div>
-  {% endif %}
-</section>
-
-<!-- ================= SELL (V3 archive) ================= -->
-<section class="panel" id="sell">
-  <p class="note"><a href="#v3archive" data-goto="v3archive">→ بازگشت به آرشیو V3</a> · قواعد حد سود/ضرر و خروج زمانی V3 — فقط برای پوزیشن قدیمی آباد فعال است.</p>
-  <div class="kpis minis" style="margin-top:0">
-    <div class="kpi mini"><div class="lbl">حد سود</div><div class="val pos">{{ target }}%</div></div>
-    <div class="kpi mini"><div class="lbl">حد ضرر</div><div class="val neg">{{ stop }}%</div></div>
-    <div class="kpi mini"><div class="lbl">میانگین سود فروش‌ها</div>
-      <div class="val {{ 'pos' if avg_realised and avg_realised > 0 else ('neg' if avg_realised is not none else '') }}">
-        {{ ('%+.2f%%'|format(avg_realised)) if avg_realised is not none else '—' }}</div></div>
-    <div class="kpi mini"><div class="lbl">تعداد فروش</div><div class="val">{{ sells|length }}</div></div>
-  </div>
-
-  <p class="note">بروزرسانی تب فروش: {{ jd((sell_data or {}).get('at')) }} ·
-     تصمیم‌ها: {{ (sell_data or {}).get('sell_count', 0) }} فروش ثبت‌شده ·
-     میانگین سود فروش‌ها: {{ (sell_data or {}).get('avg_sell_pct') if (sell_data or {}).get('avg_sell_pct') is not none else '—' }}%</p>
-  <h2>کاندیدهای فروش (حلقهٔ تصمیم)</h2>
-  {% if sell_rows %}
-  <div class="table-wrap stack">
-  <table class="responsive">
-    <tr class="head"><th>نماد</th><th>تعداد</th><th>میانگین</th><th>قیمت</th><th>سود/زیان فعلی</th><th>سود/زیان کل</th><th>تصمیم</th></tr>
-    {% for p in sell_rows %}
-    <tr>
-      <td data-label="نماد"><b>{{ p.symbol }}</b></td>
-      <td data-label="تعداد" class="n">{{ '{:,.0f}'.format(p.qty) }}</td>
-      <td data-label="میانگین" class="n">{{ rial(p.avg) }}</td>
-      <td data-label="قیمت" class="n">{{ rial(p.price) }}</td>
-      <td data-label="سود/زیان فعلی" class="n {{ pcls(p.pnl_pct) }}">{{ '%+.2f'|format(p.pnl_pct) }}%</td>
-      <td data-label="سود/زیان کل" class="n {{ pcls(p.total_pct) }}">{{ '%+.2f'|format(p.total_pct) }}%</td>
-      <td data-label="تصمیم">{{ p.decision }}</td>
-    </tr>
-    {% endfor %}
-  </table>
-  </div>
-  {% else %}
-  <div class="empty">پوزیشنی برای ارزیابی وجود ندارد.</div>
-  {% endif %}
-
-  <h2>منحنی سود و زیان محقق‌شده</h2>
-  <p class="note">هر نقطه یک فروش واقعی است و ارتفاع آن سود/زیان ریالی همان معامله؛ خط، جمع تجمعی تغییر دارایی است.
-     نسخهٔ نمودار: {{ chart_version }}</p>
-  <div class="svg-scroll">{{ chart|safe }}</div>
-
-  {% if sells %}
-  <h2>فروش‌های اخیر — ۵ نماد آخر</h2>
-  <p class="note">بروزرسانی: {{ jd((sell_data or {}).get('at')) }} · منبع: realized + ژورنال</p>
-  <div class="table-wrap stack">
-  <table class="responsive">
-    <tr class="head"><th>زمان</th><th>نماد</th><th>تعداد</th><th>میانگین خرید</th><th>قیمت فروش</th><th>سود</th></tr>
-    {% for s in sells %}
-    <tr>
-      <td data-label="زمان" class="n">{{ jd(s.ts) }}</td>
-      <td data-label="نماد"><b>{{ s.symbol }}</b></td>
-      <td data-label="تعداد" class="n">{{ '{:,}'.format(s.qty|round|int) }}</td>
-      <td data-label="میانگین خرید" class="n">{{ rial(s.avg) }}</td>
-      <td data-label="قیمت فروش" class="n">{{ rial(s.price) }}</td>
-      <td data-label="سود" class="n {{ pcls(s.pnl_pct) }}">{{ '%+.2f'|format(s.pnl_pct) }}%
-        <small class="rial">{{ srial(s.pnl_rial) }} ریال</small></td>
-    </tr>
-    {% endfor %}
-  </table>
-  </div>
-  {% endif %}
 </section>
 
 <!-- ================= ORDERS ================= -->
@@ -620,26 +474,6 @@
     {% endfor %}
   </table></div>
   {% else %}<div class="empty">درسی ثبت نشده است.</div>{% endif %}
-</section>
-
-<!-- ================= DEEPSEEK EXPORT ================= -->
-<section class="panel" id="export">
-  <h2 style="margin-top:4px">DeepSeekExport — آرشیو پاسخ‌ها</h2>
-  <p class="note">جدیدترین بالا (۲۰ مورد آخر) · Copy متن را کپی می‌کند و Delete آن را از آرشیو حذف می‌کند.</p>
-  {% if exports %}
-  {% for e in exports %}
-  <div class="export-item" data-id="{{ e.id }}">
-    <div class="export-tools">
-      <button class="btn btn-copy" type="button">📋 Copy</button>
-      <button class="btn danger btn-del" type="button">🗑 Delete</button>
-      <span class="export-meta"><b>{{ e.title }}</b> · <span class="num">{{ jd(e.ts) }}</span></span>
-    </div>
-    <pre class="export-body">{{ e.content }}</pre>
-  </div>
-  {% endfor %}
-  {% else %}
-  <div class="empty">هنوز پاسخی آرشیو نشده است.</div>
-  {% endif %}
 </section>
 
 <p class="foot">WarRobot · حالت {{ mode }} · صفحه هر ۶۰ ثانیه خودکار نو می‌شود ·

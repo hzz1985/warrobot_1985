@@ -16,7 +16,7 @@
     var found = false;
     document.querySelectorAll('.panel').forEach(function (p) { if (p.id === name) found = true; });
     if (!found) name = 'f3';
-    var tabName = (name === 'buy' || name === 'sell') ? 'v3archive' : name;   /* V3 tables live under the archive tab */
+    var tabName = name;
     document.querySelectorAll('.tab').forEach(function (t) {
       var on = t.dataset.tab === tabName;
       t.classList.toggle('active', on);
