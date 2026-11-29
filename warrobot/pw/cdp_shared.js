@@ -87,6 +87,14 @@ async function acquireUiLock(waitSec) {
     } catch (e) {
       const cur = readLock(UI_LOCK);
       if (cur && cur.pid === process.pid) return true;
+      // Hark fix 2026-11-29: the owner creates the file ("wx") and writes "pid|ts|name" a moment later. A reader
+      // in between saw an empty file -> pid 0 -> "stale" -> deleted a LIVE lock (ui_lock_stale_removed owner pid 0
+      // at 09:11 on 2026-11-29) and two scripts drove the one broker tab together. Young empty file = held.
+      if (cur && !cur.pid) {
+        let young = false;
+        try { young = (Date.now() - fs.statSync(UI_LOCK).mtimeMs) < 15000; } catch (e2) { young = false; }
+        if (young) { await sleep(300); continue; }
+      }
       const age = cur ? Date.now() / 1000 - cur.ts : 1e9;
       if (!cur || !pidAlive(cur.pid) || age > LOCK_STALE_SEC) {
         try { fs.unlinkSync(UI_LOCK); } catch (e2) {}
@@ -189,9 +197,31 @@ function wrapPage(page) {
     if (isBrokerUrl(url) && isBrokerUrl(cur) && !isLoginUrl(cur)) {
       if (isBrokerRoot(url) && !isTradingPage(cur) && homeReturnWanted()) {
         logEvent("goto_home_from_subpage", { url, cur });
-        const r = await origGoto(url, opts);
+        // Hark fix 2026-11-29: page.goto("/") (no Referer) landed on /Login twice today (08:44, 09:05: session
+        // dropped, morning lost) while the in-app link clicks of advanced_portfolio_values.js never did.
+        // Go home the way a user does: click the site's own link to "/" (page 1); goto only as a fallback.
+        let r = null, how = "link";
+        const clicked = await page.evaluate(() => {
+          const vis = (e) => { const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0; };
+          const links = Array.from(document.querySelectorAll('a[href="/"]'));
+          const a = links.find((x) => vis(x) && (x.textContent || "").trim() === "1") || links.find(vis) || links[0];
+          if (!a) return false;
+          ["mousedown", "mouseup", "click"].forEach((e) =>
+            a.dispatchEvent(new MouseEvent(e, { bubbles: true, cancelable: true, view: window })));
+          return true;
+        }).catch(() => false);
+        if (clicked) {
+          try {
+            await page.waitForURL((u) => isTradingPage(u.href) || isLoginUrl(u.href),
+                                  { timeout: 30000, waitUntil: "domcontentloaded" });
+          } catch (e) { how = "link_timeout"; }
+        }
+        if (!clicked || (!isTradingPage(page.url()) && !isLoginUrl(page.url()))) {
+          how = clicked ? "goto_after_link" : "goto";
+          r = await origGoto(url, { ...(opts || {}), referer: cur });
+        }
         await page.waitForSelector("span.lm_title", { timeout: 20000 }).catch(() => {});
-        logEvent("home_returned", { url: page.url() });
+        logEvent("home_returned", { url: page.url(), how });
         return r;
       }
       logEvent("goto_skipped", { url, cur });

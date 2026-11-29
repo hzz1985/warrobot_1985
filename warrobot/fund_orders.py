@@ -485,9 +485,10 @@ def _send_sell(o: dict, dry: bool) -> dict:
     data = _flow(o["symbol"], isin, o["qty"], o["price"], "sell", dry)
     sub = bool(data.get("submitted")) and not dry
     rec = {"event": "order", "dry": dry, **o, "isin": isin, "message": data.get("message"), "submitted": sub,
-           "orderid": data.get("placed_orderid"), "flow_qty": data.get("qty")}
+           "orderid": data.get("placed_orderid"), "flow_qty": data.get("qty"),
+           "duplicate_guard": bool(data.get("duplicate_guard"))}
     _log(rec)
-    if sub:
+    if sub and not data.get("duplicate_guard"):   # Hark 2026-11-29: an order already at the broker is not re-logged/journaled
         with ORDERS_LOG.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                  "at_tehran": tehran_now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],

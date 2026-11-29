@@ -22,6 +22,17 @@ const CREDS = JSON.parse(fs.readFileSync(path.join(BASE, "state", "credentials.j
 const OCR = path.join(BASE, "ocr", "read2.js");
 const PNG = path.join(BASE, "data", "captcha_pw.png");
 const API = "https://api.meibours.ir/Web/V1";
+const RUNS = path.join(BASE, "state", "flow_runs.jsonl");
+// Hark fix 2026-11-29: every run's full result (calls, toasts, overlays, broker check) is kept for diagnosis;
+// before this the callers kept only "message" and no_order_response could not be explained.
+function emit(o) {
+  const line = JSON.stringify(o);
+  try {
+    fs.appendFileSync(RUNS, JSON.stringify({ at: new Date().toISOString(), dry: process.env.FLOW_DRY === "1",
+      symbol: process.argv[2] || "", isin: process.argv[3] || "", ...o }) + "\n");
+  } catch (e) {}
+  console.log(line);
+}
 
 function solve(uri) {
   if (!uri || !uri.startsWith("data:image")) return "";
@@ -54,10 +65,10 @@ function solve(uri) {
 
   page.on("response", async (r) => {
     const u = r.url();
-    if (/Order\/(Post|Delete)|Agreement/i.test(u)) {
+    if (/Order\/(Post|Delete|SendMultipleOrders)|Customer\/SendOrder|Agreement/i.test(u)) {
       try {
         out.calls.push({ req: u.split("?")[0].split("/").slice(-2).join("/"),
-                         status: r.status(), body: (await r.text()).slice(0, 400) });
+                         status: r.status(), body: (await r.text()).slice(0, 800), at: Date.now() });
       } catch (e) {}
     }
   });
@@ -114,14 +125,24 @@ function solve(uri) {
 
   await page.goto("https://online.meibours.ir/", { waitUntil: "domcontentloaded", timeout: 60000 });
   await page.waitForTimeout(3500);
-  if (await SESSION.needLogin(page)) {
-  const _gate = SESSION.loginAllowed();
-  if (!_gate.ok) {
-    console.log(JSON.stringify({ message: "login_blocked", reason: _gate.reason, day: _gate.day }));
-    await ctx.close();
-    return;
-  }
-  SESSION.noteLogin();
+  // Hark fix 2026-11-29: one failed OCR login made every later flow return login_blocked (90 s throttle)
+  // -> morning 08:45 sent 0 of 6. Now: wait out the throttle (max 100 s), up to 3 login attempts.
+  out.login_attempts = 0;
+  for (let la = 0; la < 3 && (await SESSION.needLogin(page)); la++) {
+    let _gate = SESSION.loginAllowed();
+    const _t0 = Date.now();
+    while (!_gate.ok && _gate.reason === "login_throttled" && Date.now() - _t0 < 100000) {
+      await page.waitForTimeout(3000);
+      _gate = SESSION.loginAllowed();
+    }
+    if (!(await SESSION.needLogin(page))) break;
+    if (!_gate.ok) {
+      emit({ message: "login_blocked", reason: _gate.reason, day: _gate.day, login_attempts: out.login_attempts });
+      await ctx.close();
+      return;
+    }
+    SESSION.noteLogin();
+    out.login_attempts = la + 1;
     let code = "";
     for (let i = 0; i < 4; i++) {
       await page.click("#captcha-img", { force: true }).catch(() => {});
@@ -141,7 +162,7 @@ function solve(uri) {
   out.url = page.url();
   if (/login/i.test(out.url)) {
     out.message = "login_failed";
-    console.log(JSON.stringify(out));
+    emit(out);
     await SESSION.save(ctx).catch(()=>{});
  await ctx.close();
     return;
@@ -190,7 +211,7 @@ function solve(uri) {
   }
   if (!(await searchVisible())) {
     out.message = "watchlist_tab_not_opened";
-    console.log(JSON.stringify(out));
+    emit(out);
     await ctx.close();
     return;
   }
@@ -323,7 +344,7 @@ function solve(uri) {
   }
   if (!out.bound || !norm(out.bound).includes(norm(symbol))) {
     out.message = "bind_mismatch wanted=" + symbol + " got=" + (out.bound || "");
-    console.log(JSON.stringify(out));
+    emit(out);
     await ctx.close();
     return;
   }
@@ -350,115 +371,412 @@ function solve(uri) {
   }
   if (!out.count_ok || !out.price_ok) {
     out.message = `field_mismatch intended=${intended} price_ok=${out.price_ok} count_ok=${out.count_ok}`;
-    console.log(JSON.stringify(out));
+    emit(out);
     await ctx.close();
     return;
   }
 
-  // ---- click the ticket button ------------------------------------------
+  // ==== Hark fix 2026-11-29 (no_order_response / submit 0 of N) =========================================
+  // Evidence 2026-11-29: 22 of 23 live clicks never reached the broker (GetTodayOrders listed only توسن 09:11:50).
+  //  * شغدیر carries a broker caution statement (ClientSideAlert type 4 «بیانیه اطلاع از ابهام معاملات تحت
+  //    احتیاط»). Its click opened #modal-index (tick + «تایید» needed) and sent nothing; the modal stayed open and
+  //    covered the send button, so every later click (getByRole link «خرید») timed out (8 s), the old code
+  //    clicked the modal's «تایید» without the tick (no effect) and timed out again: 30 s per order, no request.
+  //    توسن 09:11 worked only because that run reloaded the page (modal gone).
+  //  * old fallback clicked <a id=send_order_btnBuySell>; the handler sits on the inner div #send_order_btnSendOrder.
+  //  * sells never selected the sell tab (.orderside86), so «فروش» was never clickable (no sell ever succeeded).
+  // New rules: select the side tab, close leftover dialogs (decline only, never accept), verify the button is on
+  // top, click it ONCE, handle the caution statement (decline + report unless the user enabled
+  // config broker.accept_caution_statement), read the API answer + toasts, prove the order in
+  // GetTodayOrders/GetOpenOrder by isin + side (new orderid only). A live order for the same isin + side today
+  // = already placed -> never sent again (no duplicates on retries).
+  const API_TODAY = API + "/Order/GetTodayOrders/Customer/GetCustomerTodayOrders";
+  const API_OPEN = API + "/Order/GetOpenOrder/OpenOrder";
+  const sideId = side === "sell" ? 86 : 65;
+  const sideFa = side === "sell" ? "فروش" : "خرید";
+
+  async function brokerOrders() {
+    return await page.evaluate(async ({ a, b }) => {
+      const get = async (u) => {
+        try { const r = await fetch(u, { credentials: "include" }); const t = await r.text();
+              const d = JSON.parse(t); return { ok: r.status === 200 && d.IsSuccessfull !== false, data: d.Data || [], status: r.status }; }
+        catch (e) { return { ok: false, data: [], err: String(e).slice(0, 80) }; }
+      };
+      return { today: await get(a), open: await get(b) };
+    }, { a: API_TODAY, b: API_OPEN }).catch((e) => ({ today: { ok: false, data: [] }, open: { ok: false, data: [] }, err: String(e).slice(0, 80) }));
+  }
+  const isLiveOrder = (o) => !o.errorcode &&
+    !/(حذف|لغو|خطا|رد شد|منقضی)/.test(String(o.status || "")) &&
+    !/(delet|cancel|error|reject|expir)/i.test(String(o.state || ""));
+  const mineOrders = (snap) => {
+    const all = [...(snap.today.data || []), ...(snap.open.data || [])];
+    const seen = new Set(), res = [];
+    for (const o of all) {
+      const id = String(o.orderid || "");
+      if (!id || seen.has(id)) continue;
+      const sameIsin = isin ? String(o.nsccode || "").trim() === isin
+                            : norm(String(o.symbol || "")).replace(/\d+$/, "") === norm(symbol);
+      const sameSide = Number(o.ordersideid) === sideId || String(o.orderside || "").includes(sideFa);
+      if (sameIsin && sameSide) { seen.add(id); res.push(o); }
+    }
+    return res;
+  };
+
+  async function sendBtnState() {
+    return await page.evaluate((want) => {
+      const vis = (e) => { if (!e) return false; const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+        return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none"; };
+      const btn = Array.from(document.querySelectorAll("#send_order_btnSendOrder")).find(vis) ||
+                  document.querySelector("#send_order_btnSendOrder");
+      if (!btn) return { exists: false };
+      btn.scrollIntoView({ block: "center", inline: "center" });
+      const r = btn.getBoundingClientRect();
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      const top = document.elementFromPoint(x, y);
+      const onTop = !!top && (top === btn || btn.contains(top));
+      let cover = null;
+      if (!onTop && top) {
+        let n = top, root = top;
+        while (n && n !== document.body) {
+          const st = getComputedStyle(n);
+          if ((st.position === "fixed" || st.position === "absolute") && (parseInt(st.zIndex || "0", 10) > 0 || st.position === "fixed")) root = n;
+          n = n.parentElement;
+        }
+        cover = { tag: root.tagName, id: root.id, cls: String(root.className || "").slice(0, 80),
+                  text: (root.innerText || "").replace(/\s+/g, " ").trim().slice(0, 240) };
+      }
+      const text = (btn.innerText || btn.textContent || "").trim();
+      return { exists: true, visible: vis(btn), text, sideOk: text === want, onTop, cover, tag: btn.tagName };
+    }, buttonName).catch((e) => ({ exists: false, err: String(e).slice(0, 80) }));
+  }
+
+  // close covering dialogs. NEVER accepts a legal agreement (توافق نامه / تحت احتیاط) or changes a password.
+  async function clearOverlays() {
+    const res = await page.evaluate(() => {
+      const vis = (e) => { if (!e) return false; const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+        return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none" && s.opacity !== "0"; };
+      const t = (e) => (e.innerText || e.textContent || e.value || "").replace(/\s+/g, " ").trim();
+      const fire = (el) => ["mousedown", "mouseup", "click"].forEach((ev) =>
+        el.dispatchEvent(new MouseEvent(ev, { bubbles: true, cancelable: true, view: window })));
+      const done = [];
+      // 1) broker-wide online agreement (توافق نامه): needs the user - neither accept nor reject it
+      const agr = document.getElementById("agreement-text-body");
+      if (agr && vis(agr)) return { done, blocked: "online_agreement_modal_needs_user" };
+      // 1b) per-symbol caution statement (#modal-index / #message_alert, «بیانیه اطلاع از ابهام معاملات تحت احتیاط»)
+      //     left open by an earlier order: decline it with its own «انصراف» (closeModal) or ×. Never «تایید».
+      const mi = document.getElementById("modal-index");
+      if (mi && vis(mi)) {
+        const cancel = Array.from(mi.querySelectorAll(".btn-cancel, button.close")).find(vis);
+        const title = ((document.getElementById("modal-title") || {}).innerText || "").trim().slice(0, 60);
+        if (cancel) { fire(cancel); done.push("modal_index_cancelled:" + title); }
+        else { mi.style.display = "none"; done.push("modal_index_hidden:" + title); }
+      }
+      // 2) the order confirm modal left open by an earlier run: close it, never confirm here
+      const cm = document.getElementById("sendorder_confirmModal");
+      if (cm && vis(cm)) { cm.style.display = "none"; done.push("stale_confirm_hidden"); }
+      // 3) any other visible dialog / overlay: its close-type button
+      const CLOSE = /^(×|✕|x|بستن|انصراف|بعدا|بعداً|متوجه شدم|فعلا نه|فعلاً نه|خیر|close|ok|باشه|تایید|تأیید)$/i;
+      const NEVER = /(قبول|پذیرش|می‌پذیرم|میپذیرم|موافقم|تغییر|ارسال|خرید|فروش)/;
+      const roots = Array.from(document.querySelectorAll(
+        ".modal, [role=dialog], .bootbox, .swal2-container, .jconfirm, .ui-dialog, .k-window, #siteVersionContainer, .introjs-overlay, .introjs-tooltip, [class*=guided], [class*=tour], [class*=popup], [class*=Popup], [id*=modal], [id*=Modal]"))
+        .filter(vis).filter((e) => !e.closest("#sendorder-container") && !e.closest("#modal-index"))
+        .filter((e) => { const st = getComputedStyle(e), b = e.getBoundingClientRect();   // real overlays only
+                         return (st.position === "fixed" || st.position === "absolute") && b.width > 200 && b.height > 80; });
+      for (const r of roots) {
+        const txt = t(r);
+        if (/توافق ?نامه|تحت احتیاط|تحت احتياط/.test(txt) && !/پیغام|پیام/.test(txt)) { done.push("agreement_like_left:" + txt.slice(0, 60)); continue; }
+        const cands = Array.from(r.querySelectorAll("button, a, input[type=button], .close, [data-dismiss], span, div")).filter(vis)
+          .filter((e) => e.children.length <= 2);
+        // a dialog about orders (حذف/لغو/سفارش): only a pure close/cancel, never «تایید»
+        const strict = /(حذف|لغو|ابطال|سفارش)/.test(txt);
+        const SAFE = /^(×|✕|x|بستن|انصراف|close)$/i;
+        const btn = cands.find((e) => e.matches(".close, [data-dismiss], [aria-label=Close], [aria-label=close]")) ||
+                    cands.find((e) => (strict ? SAFE : CLOSE).test(t(e)) && !NEVER.test(t(e)));
+        if (btn) { fire(btn); done.push("closed:" + (t(btn) || btn.className).slice(0, 20) + "@" + txt.slice(0, 50)); }
+      }
+      return { done };
+    }).catch((e) => ({ done: [], err: String(e).slice(0, 80) }));
+    await page.keyboard.press("Escape").catch(() => {});
+    await page.waitForTimeout(600);
+    return res;
+  }
+
+  async function installNotifyHook() {
+    await page.evaluate(() => {
+      if (window.__harkNotifyHook) return;
+      window.__harkNotes = [];
+      const push = (kind, a) => { try { window.__harkNotes.push({ t: Date.now(), kind,
+        type: a && a.type, text: String((a && (a.text || a.message)) || a || "").replace(/<[^>]+>/g, " ").slice(0, 300) }); } catch (e) {} };
+      if (typeof window.Notify === "function") {
+        const o = window.Notify;
+        window.Notify = function (m) { push("notify", m); return o.apply(this, arguments); };
+      }
+      try {
+        if (window.layoutApi && typeof window.layoutApi.showModalAlert === "function") {
+          const o2 = window.layoutApi.showModalAlert;
+          window.layoutApi.showModalAlert = function (msg, title) { push("alert", { text: (title || "") + ": " + (msg || "") }); return o2.apply(this, arguments); };
+        }
+      } catch (e) {}
+      window.__harkNotifyHook = true;
+    }).catch(() => {});
+  }
+  const readNotes = async () => await page.evaluate(() => (window.__harkNotes || []).slice(-12)).catch(() => []);
+
+  async function setFields() {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await setVal("#send_order_txtCount", out.qty);
+      await setVal("#send_order_txtPrice", intended);
+      await page.waitForTimeout(250);
+      const c = (await readVal("#send_order_txtCount")).replace(/[,\s]/g, "");
+      const p = (await readVal("#send_order_txtPrice")).replace(/[,\s]/g, "");
+      out.count_ok = c === String(out.qty);
+      out.price_ok = String(p) === String(intended);
+      if (out.count_ok && out.price_ok) return true;
+    }
+    return false;
+  }
+
+  // ---- 1) ticket side (buy/sell) -----------------------------------------------------------------------
   const buttonName = side === "sell" ? "فروش" : "خرید";
-  // ---- precise send time (Hark fix #1) ----------------------------------
-  // FLOW_AT_EPOCH_MS = the OS-clock epoch (ms) at which the click must happen,
-  // e.g. 08:45:01.000 Tehran. Everything above (session, bind, fields) is done
-  // before it, so the order leaves at the exact second instead of minutes later.
+  let bs = await sendBtnState();
+  if (bs.exists && !bs.onTop) { await installNotifyHook(); out.pre_overlays = await clearOverlays(); bs = await sendBtnState(); }
+  if (bs.exists && !bs.sideOk) {
+    await page.locator(`.ordertabs.orderside${sideId}:visible, .orderside${sideId}:visible`).first()
+      .click({ timeout: 4000 }).catch(() => {});
+    await page.waitForTimeout(600);
+    bs = await sendBtnState();
+    if (!bs.sideOk) {   // the panel's own API (same function the tab calls)
+      await page.evaluate((s) => { try { if (s === 86) SendOrderApi.focusSellPriceTxt(); else SendOrderApi.focusBuyPrice(); } catch (e) {} }, sideId);
+      await page.waitForTimeout(600);
+      bs = await sendBtnState();
+    }
+    if (bs.sideOk && !(await setFields())) {
+      out.message = `field_mismatch_after_side intended=${intended} price_ok=${out.price_ok} count_ok=${out.count_ok}`;
+      emit(out); await ctx.close(); return;
+    }
+  }
+  out.send_button = bs;
+  if (!bs.exists || !bs.sideOk) {
+    out.message = !bs.exists ? "send_button_not_found" : `side_not_selected want=${buttonName} got=${bs.text}`;
+    emit(out); await ctx.close(); return;
+  }
+
+  // ---- 2) duplicate guard: a live order for this isin + side today means it is already placed -------------
+  const pre = await brokerOrders();
+  out.pre_check = { today_ok: pre.today.ok, open_ok: pre.open.ok };
+  const preMine = mineOrders(pre);
+  const preIds = new Set(preMine.map((o) => String(o.orderid)));
+  const liveMine = preMine.filter(isLiveOrder);
+  out.broker_existing = liveMine.map((o) => ({ orderid: String(o.orderid), qty: o.qunatity, price: o.orderprice,
+                                               time: o.time, status: String(o.status || "").trim(), executed: o.excuted }));
+  if (liveMine.length) {
+    const o = liveMine[0];
+    out.duplicate_guard = true;
+    out.placed_orderid = String(o.orderid);
+    out.placed_price = parseFloat(o.orderprice) || null;
+    out.submitted = process.env.FLOW_DRY !== "1";
+    out.message = `already_at_broker (OrderId=${o.orderid}, qty=${o.qunatity}, ${o.time}) - not sent again`;
+    emit(out); await ctx.close(); return;
+  }
+  if (!pre.today.ok && !pre.open.ok) {
+    // we cannot prove there is no earlier order -> do not risk a duplicate
+    out.message = "broker_orders_unreadable - not sent (duplicate guard)";
+    emit(out); await ctx.close(); return;
+  }
+
+  // ---- 2b) does the broker ask a caution statement for this symbol? (ClientSideAlert types 1-6) ----------
+  out.client_alert = await page.evaluate(async ({ api, isin }) => {
+    try {
+      const d = await (await fetch(api + "/Symbol/GetClientSideAlert", { credentials: "include" })).json();
+      const x = (d.Data || []).find((a) => a.SymbolISIN === isin);
+      return x ? { type: x.ClientSideAlert, title: String(x.ClientSideAlertTitle || "").slice(0, 80) } : null;
+    } catch (e) { return { err: String(e).slice(0, 60) }; }
+  }, { api: API, isin }).catch(() => null);
+  let ACCEPT_CAUTION = false;   // config.json broker.accept_caution_statement (default false: needs the user's OK)
+  try { ACCEPT_CAUTION = JSON.parse(fs.readFileSync(path.join(BASE, "config.json"), "utf8")).broker?.accept_caution_statement === true; } catch (e) {}
+  out.accept_caution = ACCEPT_CAUTION;
+
+  // ---- 3) nothing may cover the send button --------------------------------------------------------------
+  await installNotifyHook();
+  out.overlays = [];
+  for (let k = 0; k < 3; k++) {
+    bs = await sendBtnState();
+    if (bs.onTop) break;
+    const cl = await clearOverlays();
+    out.overlays.push({ cover: bs.cover, ...cl });
+    if (cl.blocked) break;
+  }
+  bs = await sendBtnState();
+  out.send_button = bs;
+  if (!bs.onTop) {
+    out.message = "send_button_covered: " + ((bs.cover && bs.cover.text) || (bs.cover && bs.cover.id) || "?").slice(0, 120);
+    emit(out); await ctx.close(); return;
+  }
+
+  // ---- 4) precise send time (Hark fix #1) ---------------------------------------------------------------
+  // FLOW_AT_EPOCH_MS = the OS-clock epoch (ms) at which the click must happen, e.g. 08:45:01.000 Tehran.
   const atMs = parseInt(process.env.FLOW_AT_EPOCH_MS || "0", 10);
   if (atMs > 0) {
     const lead = atMs - Date.now();
     out.waited_ms = Math.max(0, lead);
     if (lead > 15 * 60 * 1000) {
       out.message = "send_time_too_far";
-      console.log(JSON.stringify(out));
-      await ctx.close();
-      return;
+      emit(out); await ctx.close(); return;
     }
-    while (Date.now() < atMs - 1500) await page.waitForTimeout(Math.min(250, atMs - 1500 - Date.now()));
-    // the panel may have re-rendered while we waited: re-assert the fields, then
-    // spend the last 1.5 s idle so the click itself is not delayed
+    while (Date.now() < atMs - 2500) await page.waitForTimeout(Math.min(250, atMs - 2500 - Date.now()));
+    // the panel may have re-rendered (or a dialog popped up) while we waited
     await setVal("#send_order_txtCount", out.qty);
     await setVal("#send_order_txtPrice", intended);
+    bs = await sendBtnState();
+    if (!bs.onTop) { await clearOverlays(); bs = await sendBtnState(); }
+    if (!bs.onTop || !bs.sideOk) {
+      out.send_button = bs;
+      out.message = "send_button_covered_at_send_time: " + ((bs.cover && bs.cover.text) || bs.text || "?").slice(0, 120);
+      emit(out); await ctx.close(); return;
+    }
     while (Date.now() < atMs - 30) await page.waitForTimeout(Math.min(250, Math.max(1, atMs - Date.now() - 20)));
     while (Date.now() < atMs) { /* spin the last few ms */ }
   }
   if (process.env.FLOW_DRY === "1") {
     out.click_epoch_ms = Date.now();          // rehearsal: when the click WOULD happen
-    out.message = "dry-run: form verified, order NOT submitted";
-    console.log(JSON.stringify(out));
-    await ctx.close();
-    return;
+    out.message = "dry-run: form verified, send button on top, order NOT submitted" +
+      (out.client_alert && out.client_alert.type ? ` (broker will ask caution statement type ${out.client_alert.type}; accept=${ACCEPT_CAUTION})` : "");
+    emit(out); await ctx.close(); return;
   }
+
+  // ---- 5) ONE click on the real send button -------------------------------------------------------------
   out.click_epoch_ms = Date.now();
+  out.clicked = false;
   try {
-    await page.getByRole("link", { name: buttonName }).first().click({ timeout: 8000 });
+    await page.locator("#send_order_btnSendOrder:visible").first().click({ timeout: 4000 });
+    out.clicked = "mouse";
   } catch (e) {
-    await page.evaluate(() => {
-      const a = document.getElementById("send_order_btnBuySell");
-      if (a) { a.scrollIntoView({ block: "center" }); a.click(); }
-    }).catch(() => {});
+    out.click_err = String(e).slice(0, 160);
+    await page.waitForTimeout(1200);
+    const anySend = out.calls.some((c) => /Order\/Post|SendOrder|SendMultipleOrders/i.test(c.req));
+    const st = anySend ? { onTop: false } : await sendBtnState();
+    if (anySend) out.clicked = "mouse_threw_but_sent";
+    else if (st.onTop && st.sideOk) {           // nothing covers it: the panel's own handler, still one click
+      out.clicked = await page.evaluate(() => {
+        const b = document.querySelector("#send_order_btnSendOrder"); if (!b) return false; b.click(); return "js";
+      }).catch(() => false);
+    }
   }
-  await page.waitForTimeout(6000);
-
-  // agreement modal
-  const accepted = await page.evaluate(() => {
-    let btn = null;
-    document.querySelectorAll("button,a,span,div").forEach((x) => {
-      if (btn) return;
-      const t = (x.innerText || "").trim();
-      if (/^(تایید|تأیید|موافقم|می‌پذیرم|قبول|پذیرش)$/.test(t) && x.offsetParent !== null) btn = x;
-    });
-    if (!btn) return false;
-    ["mousedown", "mouseup", "click"].forEach((e) =>
-      btn.dispatchEvent(new MouseEvent(e, { bubbles: true, cancelable: true, view: window })));
-    return true;
-  });
-  if (accepted) {
-    await page.waitForTimeout(3000);
-    try { await page.getByRole("link", { name: buttonName }).first().click({ timeout: 8000 }); }
-    catch (e) {}
-    await page.waitForTimeout(6000);
+  if (!out.clicked) {
+    out.message = "send_click_failed";
+    emit(out); await ctx.close(); return;
+  }
+  // order confirm dialog (only when the broker setting DontShowOrderConfirm is off)
+  for (let i = 0; i < 6; i++) {
+    await page.waitForTimeout(250);
+    const conf = await page.evaluate(() => {
+      const m = document.getElementById("sendorder_confirmModal");
+      const b = document.getElementById("sendorder_ModalConfirm_btnSendOrder");
+      if (!m || !b || getComputedStyle(m).display === "none") return false;
+      b.click(); return true;
+    }).catch(() => false);
+    if (conf) { out.confirm_modal = "confirmed"; break; }
   }
 
-  // ---- did the broker accept it? (from the captured Post response) --------
-  for (const c of out.calls) {
-    if (c.req !== "Order/Post") continue;
+  // ---- 5b) caution statement (#modal-index) instead of an order: the panel returned BEFORE any request -----
+  const isSendCall = (c) => /Order\/Post|SendOrder|SendMultipleOrders/i.test(c.req);
+  await page.waitForTimeout(700);
+  const cautionModal = async () => await page.evaluate(() => {
+    const vis = (e) => !!e && e.getBoundingClientRect().width > 0 && getComputedStyle(e).display !== "none";
+    const m = document.getElementById("modal-index"), ma = document.getElementById("message_alert");
+    if (!vis(m) || !vis(ma)) return null;
+    return { title: ((document.getElementById("modal-title") || {}).innerText || "").trim().slice(0, 80),
+             text: ((document.getElementById("divMessage") || {}).innerText || "").replace(/\s+/g, " ").trim().slice(0, 160) };
+  }).catch(() => null);
+  let cm = await cautionModal();
+  if (cm && !out.calls.some(isSendCall)) {
+    out.caution_modal = cm;
+    if (ACCEPT_CAUTION) {
+      // user-approved: tick «متن فوق را مطالعه کرده و با آن موافقم», «تایید», then the ONE real send click
+      await page.locator("#modalCheckboxAgreement").check({ timeout: 3000, force: true }).catch(() => {});
+      await page.locator("#modal-index .okAgreement:visible").first().click({ timeout: 3000 }).catch(() => {});
+      await page.waitForTimeout(800);
+      cm = await cautionModal();
+      if (cm || out.calls.some(isSendCall)) {
+        out.message = "caution_statement_not_accepted: " + (out.caution_modal.title || "");
+        await page.evaluate(() => { try { closeModal(); } catch (e) {} });
+        emit(out); await ctx.close(); return;
+      }
+      out.caution_accepted = true;
+      await setVal("#send_order_txtCount", out.qty);
+      await setVal("#send_order_txtPrice", intended);
+      const st2 = await sendBtnState();
+      if (!st2.onTop || !st2.sideOk) { out.message = "send_button_covered_after_caution"; emit(out); await ctx.close(); return; }
+      await page.locator("#send_order_btnSendOrder:visible").first().click({ timeout: 4000 }).catch(() => {});
+      out.clicked = out.clicked + "+after_caution";
+      await page.waitForTimeout(700);
+    } else {
+      // decline it so it does not cover the button for the next orders (this blocked 22 orders on 2026-11-29)
+      await page.locator("#modal-index .btn-cancel:visible").first().click({ timeout: 3000 })
+        .catch(async () => { await page.evaluate(() => { try { closeModal(); } catch (e) {} }); });
+      out.message = "caution_statement_required: " + (out.caution_modal.title || "?") +
+                    " - not sent (set config broker.accept_caution_statement=true only with the user's OK)";
+      emit(out); await ctx.close(); return;
+    }
+  }
+
+  // ---- 6) the broker's answer: API response (Order/Post or Customer/SendOrder) + toasts -------------------
+  const isSend = isSendCall;
+  for (let i = 0; i < 40 && !out.calls.some(isSend); i++) await page.waitForTimeout(250);
+  for (const c of out.calls.filter(isSend)) {
     try {
       const d = JSON.parse(c.body);
+      out.api = { status: c.status, ok: d.IsSuccessfull, msg: d.MessageDesc || d.MessageCode || null,
+                  orderid: d.Data && d.Data.OrderId != null ? String(d.Data.OrderId) : null };
       if (d.IsSuccessfull && d.Data && Number(d.Data.OrderId) > 0) {
         out.submitted = true;
         out.placed_orderid = String(d.Data.OrderId);
         out.message = `سفارش با موفقیت ثبت شد (OrderId=${out.placed_orderid})`;
-      } else if (d.IsSuccessfull === false && d.MessageDesc) {
-        out.message = String(d.MessageDesc);
+      } else if (d.IsSuccessfull === false) {
+        out.message = "broker_rejected: " + String(d.MessageDesc || d.MessageCode || "IsSuccessfull=false");
       }
-    } catch (e) {}
+    } catch (e) { out.api = { status: c.status, raw: String(c.body || "").slice(0, 160) }; }
   }
-  if (!out.submitted) {
-    out.message = out.message || "no_order_response";
-  }
+  if (!out.calls.some(isSend)) out.api = { none: true };
 
-  // ---- verify the price the broker recorded ------------------------------
-  try {
-    const raw = await page.evaluate(async (api) => {
-      const r = await fetch(api + "/Order/GetOpenOrder/OpenOrder", { credentials: "include" });
-      return await r.text();
-    }, API);
-    const d = JSON.parse(raw);
-    // same symbol AND same side, so an older buy never "proves" a new sell (and vice versa)
-    const sideFa = side === "sell" ? "فروش" : "خرید";
-    const mine = (d.Data || []).find((o) => String(o.symbol || "").trim() === symbol &&
-                                            String(o.orderside || "").includes(sideFa));
-    if (mine) {
-      out.placed_price = parseFloat(mine.orderprice);
-      out.placed_orderid = String(mine.orderid || out.placed_orderid || "");
-      if (!out.submitted && /no_order_response/.test(out.message || "")) {
-        out.message = `ثبت شد (تأیید از سفارشات باز، OrderId=${out.placed_orderid})`;
+  // ---- 7) proof: a NEW order for this isin + side in today's / open orders --------------------------------
+  for (let i = 0; i < 8; i++) {
+    await page.waitForTimeout(i === 0 ? 1500 : 2000);
+    const post = await brokerOrders();
+    const fresh = mineOrders(post).filter((o) => !preIds.has(String(o.orderid)));
+    if (fresh.length) {
+      const o = fresh.find(isLiveOrder) || fresh[0];
+      out.placed_orderid = String(o.orderid);
+      out.placed_price = parseFloat(o.orderprice) || null;
+      out.broker_status = String(o.status || "").trim() + (o.errorcode ? " err=" + o.errorcode : "");
+      if (isLiveOrder(o)) {
+        out.submitted = true;
+        if (!/موفقیت/.test(out.message || "")) out.message = `ثبت شد (تأیید از سفارشات امروز، OrderId=${out.placed_orderid})`;
+      } else {
+        out.submitted = false;
+        out.message = "broker_rejected_order: " + out.broker_status;
       }
-      out.submitted = true;
-      if (out.intended_price && Math.abs(out.placed_price - out.intended_price) > 0.5) {
+      if (out.intended_price && out.placed_price && Math.abs(out.placed_price - out.intended_price) > 0.5) {
         out.mismatch = { intended: out.intended_price, placed: out.placed_price };
       }
+      break;
     }
-  } catch (e) {}
-
-  console.log(JSON.stringify(out));
+    if (out.api && out.api.ok === false) break;   // definitive reject, nothing will appear
+  }
+  out.notes = await readNotes();
+  if (!out.submitted && !out.message) {
+    const err = (out.notes || []).filter((n) => n.type === "error" || n.kind === "alert").map((n) => n.text).join(" | ");
+    out.message = err ? "broker_notice: " + err.slice(0, 200)
+                      : (out.api && out.api.ok ? "sent_unconfirmed (api ok, no order in today's list)" : "no_order_response");
+  }
+  if (!out.submitted) {
+    try {
+      const dir = path.join(BASE, "state", "flow_shots");
+      fs.mkdirSync(dir, { recursive: true });
+      out.screenshot = path.join(dir, `${Date.now()}_${side}_${String(isin || "x")}.png`);
+      await page.screenshot({ path: out.screenshot, timeout: 8000 });
+    } catch (e) { out.screenshot_err = String(e).slice(0, 80); }
+  }
+  emit(out);
   await ctx.close();
 })();
