@@ -40,7 +40,18 @@ try:                                   # Hark 2026-11-27: F3_QVGM view (read-onl
 except Exception as _f3_exc:           # pragma: no cover
     F3 = None
     print(f"[f3] import failed: {_f3_exc}", flush=True)
+try:                                   # Hark 2026-11-29: «چرا خریدیم» tab (read-only)
+    import f3_reasons as FR
+except Exception as _fr_exc:           # pragma: no cover
+    FR = None
+    print(f"[why] import failed: {_fr_exc}", flush=True)
 app = Flask(__name__)
+
+
+def _why_view() -> dict:
+    if FR is None:
+        return {"ok": False, "error": "f3_reasons import failed", "cards": [], "open_buys": []}
+    return FR.safe_payload()
 
 
 def _f3_view() -> dict:
@@ -681,6 +692,7 @@ def index():
     return render_template(
         "index.html",
         f3=_f3_view(),
+        why=_why_view(),
         dash=Wdata.dashboard(positions=positions, target=target, stop=stop, max_pos=max_pos),
         advice=advice,
         picks=picks, exports=exports, prompts=prompts, positions=positions, sell_rows=sell_rows,
@@ -740,6 +752,12 @@ def api_f3():
     fn.pop("rank_of", None)
     d["funnel"] = fn
     return jsonify(d)
+
+
+@app.route("/api/why")
+def api_why():
+    """«چرا خریدیم» data (read-only JSON)."""
+    return jsonify(_why_view())
 
 
 @app.route("/api/buy")
