@@ -264,16 +264,26 @@ def _ref_close(sym: str, plan: dict) -> float:
         return 0.0
 
 
+def _halt_state(sym: str) -> dict:
+    try:
+        import halt_check
+        return halt_check.state(sym)
+    except Exception as e:                       # fail-open: the broker decides, as before
+        return {"halted": False, "error": str(e)[:80]}
+
+
 # ------------------------------------------------------------------ the decision (no orders)
 def plan_now(cash: float, open_orders: list | None = None, sold_afran_today: bool | None = None,
              bought_today: set | None = None, buy_px=None, sell_px=None, ref_close=None,
-             simulate_afran_sale: bool = False, stop_px=None) -> dict:
+             simulate_afran_sale: bool = False, stop_px=None, per_name_cap: float | None = None,
+             halted_fn=None) -> dict:
     fc = FL.fund_config()
     _, cfg = SF.load_config(BASE / "config.json")
     w2cfg = W2.config(BASE / "config.json")
     buy_px = buy_px or _buy_px
     sell_px = sell_px or _sell_px
     stop_px = stop_px or _stop_px
+    halted_fn = halted_fn or _halt_state
     open_buys, open_sells, reserved = open_order_book(open_orders or [])
     bought_today = submitted_today("buy") if bought_today is None else bought_today
     if sold_afran_today is None:
@@ -286,6 +296,11 @@ def plan_now(cash: float, open_orders: list | None = None, sold_afran_today: boo
            "war2": {"name": w2cfg["name"], "stop_fixed_pct": w2cfg["stop_fixed_pct"], "active": w2cfg["active"]}}
     total = cap["total"]
     per_name = cap["stock_budget"] / max(1, cfg.n_hold)
+    if per_name_cap and per_name_cap > 0 and per_name > per_name_cap:
+        # Hark 2026-11-29 replanfix: after the افران sale the broker cash already holds the proceeds while the
+        # positions snapshot still shows the sold shares -> total counted twice; keep the pre-sale per-name budget
+        out["per_name_uncapped"] = round(per_name, 0)
+        per_name = float(per_name_cap)
     out["per_name"] = round(per_name, 0)
     min_trade = fc["min_trade_rial"]
     leg = set(cap["legacy_v3"])
@@ -397,6 +412,16 @@ def plan_now(cash: float, open_orders: list | None = None, sold_afran_today: boo
             continue
         if need < min_trade:
             out["notes"].append(f"{s}: need {need:,.0f} < min trade"); continue
+        # Hark 2026-12-01 (user-approved, permanent): never send a buy for a halted (متوقف/ممنوع) symbol.
+        # Its slot's money stays in cash (not given to the next name) and it is bought again once it reopens.
+        hs = halted_fn(s) or {}
+        if hs.get("halted"):
+            keep = min(need, spend)
+            spend -= keep
+            out.setdefault("skipped_halted", []).append({"symbol": s, "code": hs.get("code"), "title": hs.get("title"),
+                                                         "cash_kept": round(keep, 0)})
+            out["notes"].append(f"{s}: skipped_halted ({hs.get('title') or hs.get('code')}), cash kept")
+            continue
         if spend < min_trade:
             waiting.append(s); continue
         ref = ref_close(s)
@@ -432,7 +457,7 @@ def candidates_plan(out: dict, free_balance, open_orders_fn, isin_fn) -> dict:
     out["free_balance"] = round(free, 0)
     out["strategy"] = "fund"
     out["fund"] = {k: p.get(k) for k in ("capital", "per_name", "target", "notes", "waiting_for_cash", "afran_sell",
-                                         "new_rebalance", "plan_session")}
+                                         "new_rebalance", "plan_session", "skipped_halted")}
     out["total_assets"] = p["capital"]["total"]
     out["target_per_symbol"] = p["per_name"]
     out["planned_symbols"] = [b["symbol"] for b in p["buys"]]
@@ -623,7 +648,10 @@ def run(dry: bool = False, force: bool = False, plan_only: bool = False) -> dict
         report["plan"] = p
         _log({"event": "plan", "dry": dry, "cash": cash, "total": p["capital"]["total"], "per_name": p["per_name"],
               "afran_sell": p["afran_sell"], "sells": [s["symbol"] for s in p["sells"]],
-              "buys": [(b["symbol"], b["qty"], b["price"]) for b in p["buys"]], "notes": p["notes"][:8]})
+              "buys": [(b["symbol"], b["qty"], b["price"]) for b in p["buys"]], "notes": p["notes"][:8],
+              "skipped_halted": [x["symbol"] for x in p.get("skipped_halted") or []]})
+        for x in p.get("skipped_halted") or []:
+            _log({"event": "skipped_halted", "dry": dry, "side": "buy", **x})
         results = []
         if p.get("war2", {}).get("active"):
             report["war2_reprice"] = [] if dry else war2_reprice(oo)
@@ -636,9 +664,11 @@ def run(dry: bool = False, force: bool = False, plan_only: bool = False) -> dict
             time.sleep(20)
             cash = oc._free_balance() or FL.fresh_cash_snapshot()
             oo = oc._open_orders()
-            p2 = plan_now(cash, oo)
+            p2 = plan_now(cash, oo, per_name_cap=p["per_name"])
             report["replan"] = {"cash": cash, "buys": [b["symbol"] for b in p2["buys"]],
-                                "waiting_for_cash": p2.get("waiting_for_cash")}
+                                "skipped_halted": [x["symbol"] for x in p2.get("skipped_halted") or []],
+                                "waiting_for_cash": p2.get("waiting_for_cash"),
+                                "per_name": p2.get("per_name"), "per_name_uncapped": p2.get("per_name_uncapped")}
             buys = p2["buys"]
         else:
             buys = p["buys"]
