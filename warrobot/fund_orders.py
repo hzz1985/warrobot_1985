@@ -267,7 +267,7 @@ def _ref_close(sym: str, plan: dict) -> float:
 # ------------------------------------------------------------------ the decision (no orders)
 def plan_now(cash: float, open_orders: list | None = None, sold_afran_today: bool | None = None,
              bought_today: set | None = None, buy_px=None, sell_px=None, ref_close=None,
-             simulate_afran_sale: bool = False, stop_px=None) -> dict:
+             simulate_afran_sale: bool = False, stop_px=None, per_name_cap: float | None = None) -> dict:
     fc = FL.fund_config()
     _, cfg = SF.load_config(BASE / "config.json")
     w2cfg = W2.config(BASE / "config.json")
@@ -286,6 +286,11 @@ def plan_now(cash: float, open_orders: list | None = None, sold_afran_today: boo
            "war2": {"name": w2cfg["name"], "stop_fixed_pct": w2cfg["stop_fixed_pct"], "active": w2cfg["active"]}}
     total = cap["total"]
     per_name = cap["stock_budget"] / max(1, cfg.n_hold)
+    if per_name_cap and per_name_cap > 0 and per_name > per_name_cap:
+        # Hark 2026-11-29 replanfix: after the افران sale the broker cash already holds the proceeds while the
+        # positions snapshot still shows the sold shares -> total counted twice; keep the pre-sale per-name budget
+        out["per_name_uncapped"] = round(per_name, 0)
+        per_name = float(per_name_cap)
     out["per_name"] = round(per_name, 0)
     min_trade = fc["min_trade_rial"]
     leg = set(cap["legacy_v3"])
@@ -636,9 +641,10 @@ def run(dry: bool = False, force: bool = False, plan_only: bool = False) -> dict
             time.sleep(20)
             cash = oc._free_balance() or FL.fresh_cash_snapshot()
             oo = oc._open_orders()
-            p2 = plan_now(cash, oo)
+            p2 = plan_now(cash, oo, per_name_cap=p["per_name"])
             report["replan"] = {"cash": cash, "buys": [b["symbol"] for b in p2["buys"]],
-                                "waiting_for_cash": p2.get("waiting_for_cash")}
+                                "waiting_for_cash": p2.get("waiting_for_cash"),
+                                "per_name": p2.get("per_name"), "per_name_uncapped": p2.get("per_name_uncapped")}
             buys = p2["buys"]
         else:
             buys = p["buys"]
