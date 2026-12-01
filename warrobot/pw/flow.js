@@ -692,9 +692,35 @@ function solve(uri) {
   if (cm && !out.calls.some(isSendCall)) {
     out.caution_modal = cm;
     if (ACCEPT_CAUTION) {
-      // user-approved: tick «متن فوق را مطالعه کرده و با آن موافقم», «تایید», then the ONE real send click
-      await page.locator("#modalCheckboxAgreement").check({ timeout: 3000, force: true }).catch(() => {});
-      await page.locator("#modal-index .okAgreement:visible").first().click({ timeout: 3000 }).catch(() => {});
+      // user-approved (2026-11-29, permanent for all symbols 2026-12-01): tick «متن فوق را مطالعه کرده و با آن
+      // موافقم» + «تایید», then the ONE real send click.  Hark 2026-12-01 fix: Playwright .check() on the
+      // hidden/custom checkbox silently failed (شغدیر caution_statement_not_accepted), and the page's own
+      // Agree() throws half-way when #tick is missing -> do it in the page: tick, Agree(), then finish Agree's
+      // work ourselves (save LastOrderInfo for today, tick #sendorder_chbxAgreement, hide the modal).
+      out.caution_accept = await page.evaluate(() => {
+        const r = { steps: [] };
+        const cbs = Array.from(document.querySelectorAll("[id='modalCheckboxAgreement']"));
+        for (const c of cbs) {
+          if (!c.checked) { c.checked = true; try { c.dispatchEvent(new Event("change", { bubbles: true })); } catch (e) {} }
+        }
+        r.steps.push("ticked:" + cbs.length);
+        try { if (typeof Agree === "function") { Agree(); r.steps.push("Agree()"); } }
+        catch (e) { r.steps.push("Agree_err:" + String(e).slice(0, 80)); }
+        try {
+          const today = new Date().toLocaleDateString();
+          let d = []; try { d = JSON.parse(localStorage.getItem("LastOrderInfo") || "[]") || []; } catch (e) { d = []; }
+          d = d.filter((x) => x && x.date == today);
+          if (!d.some((x) => x.isin == window.isin && x.orderSide == window.orderSide && x.userName == window.UserName)) {
+            d.push({ orderSide: window.orderSide, isin: window.isin, date: today, userName: window.UserName });
+            localStorage.setItem("LastOrderInfo", JSON.stringify(d));
+          }
+          r.steps.push("saved_today");
+        } catch (e) { r.steps.push("save_err:" + String(e).slice(0, 60)); }
+        document.querySelectorAll("[id='sendorder_chbxAgreement']").forEach((c) => { c.checked = true; });
+        const m = document.getElementById("modal-index");
+        if (m && getComputedStyle(m).display !== "none") { m.style.display = "none"; r.steps.push("hid_modal"); }
+        return r;
+      }).catch((e) => ({ err: String(e).slice(0, 120) }));
       await page.waitForTimeout(800);
       cm = await cautionModal();
       if (cm || out.calls.some(isSendCall)) {
