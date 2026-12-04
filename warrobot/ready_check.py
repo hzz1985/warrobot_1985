@@ -39,6 +39,9 @@ STATE = BASE / "state"
 CAND = STATE / "candidates.csv"
 OUT = STATE / "ready_check.json"
 MIN_FREE = 6_000_000
+# F3/War2 (Hark 2026-11-28): in fund mode the buy list is the F3 plan (state/fund_plan.json), not the V3
+# candidates.csv, and a planned افران-excess / War2-stop sale counts as funding (fund_orders sells first).
+import fund_checks as FC  # noqa: E402
 
 
 def _snapshot() -> dict:
@@ -61,7 +64,37 @@ def _blocked(broker: dict) -> float:
     return float(m.group(1)) if m else 0.0
 
 
+def _validate_fund_list() -> dict:
+    ps = FC.plan_summary()
+    res = {"ok": False, "rows": ps["n_targets"], "problems": list(ps["problems"]), "symbols": [],
+           "source": "fund_plan.json", "plan_at": ps["at"], "action": ps["action"]}
+    for t in FC.targets():
+        info = {"symbol": t["symbol"], "isin": FC.resolve_isin(t["symbol"]), "close": float(t["close"] or 0),
+                "ok": False, "why": ""}
+        if not info["isin"]:
+            info["why"] = "ISIN پیدا نشد"
+            res["problems"].append(f"{t['symbol']}: ISIN پیدا نشد")
+        elif info["close"] <= 0:
+            info["why"] = "قیمت مرجع در برنامه صفر است"
+            res["problems"].append(f"{t['symbol']}: قیمت مرجع صفر است")
+        else:
+            info["ok"] = True
+        res["symbols"].append(info)
+    res["ok"] = not res["problems"]
+    return res
+
+
+def _fund_orders() -> dict:
+    po = FC.planned_orders(timeout=300)
+    p = po.get("plan") or {}
+    return {"ok": bool(po.get("ok")), "sells": [(x.get("symbol"), x.get("qty")) for x in FC.sells_of(p)],
+            "buys": [(x.get("symbol"), x.get("qty")) for x in p.get("buys") or []],
+            "waiting": p.get("waiting_for_cash") or [], "summary": FC.orders_summary(p) if p else po.get("err")}
+
+
 def _validate_list() -> dict:
+    if FC.fund_mode():
+        return _validate_fund_list()
     res = {"ok": False, "rows": 0, "problems": [], "symbols": []}
     if not CAND.exists():
         res["problems"].append("فایل candidates.csv وجود ندارد (اسکن شبانه اجرا نشده)")
@@ -117,9 +150,19 @@ def _body(snap: dict, free: float, blocked: float, lst: dict, ready: bool) -> st
     lines = [f"زمان بررسی: {now}", ""]
     lines.append(f"{'✔' if login_ok else '✘'} وضعیت لاگین کارگزاری: "
                  f"{'وارد شده' if login_ok else 'وارد نشده'}")
-    lines.append(f"{'✔' if free > MIN_FREE else '✘'} موجودی آزاد: {free:,.0f} ریال "
+    fo = snap.get("fund_orders") or {}
+    funded = free > MIN_FREE or bool(fo.get("sells"))
+    lines.append(f"{'✔' if funded else '✘'} موجودی آزاد: {free:,.0f} ریال "
                  f"(بلوکه: {blocked:,.0f})")
-    lines.append(f"{'✔' if lst['ok'] else '✘'} لیست خرید: {lst['rows']} نماد")
+    if fo:
+        lines.append(f"{'✔' if fo.get('ok') else '✘'} سفارش‌های برنامه‌ریزی‌شدهٔ {FC.label()}: "
+                     f"فروش {fo.get('sells')} · خرید {fo.get('buys')}"
+                     + (f" · منتظر نقد: {fo.get('waiting')}" if fo.get("waiting") else ""))
+    if lst.get("source") == "fund_plan.json":
+        lines.append(f"{'✔' if lst['ok'] else '✘'} برنامهٔ {FC.label()} (fund_plan.json، {lst.get('plan_at')}، "
+                     f"{lst.get('action')}): {lst['rows']} نماد هدف")
+    else:
+        lines.append(f"{'✔' if lst['ok'] else '✘'} لیست خرید: {lst['rows']} نماد")
     for s in lst.get("symbols", []):
         mark = "✔" if s["ok"] else "✘"
         extra = f" — {s['why']}" if s.get("why") else ""
@@ -135,9 +178,12 @@ def _body(snap: dict, free: float, blocked: float, lst: dict, ready: bool) -> st
         lines.append("اقدام دستی لازم:")
         if not login_ok:
             lines.append(" • ورود دستی به https://online.meibours.ir و بررسی نام کاربری/رمز/کپچا")
-        if free <= MIN_FREE:
+        if not funded:
             lines.append(" • بررسی مانده حساب و لغو سفارش‌های بازِ بلوکه‌شده")
-        if not lst["ok"]:
+        if not lst["ok"] and lst.get("source") == "fund_plan.json":
+            lines.append(" • اجرای دستی برنامهٔ شبانهٔ F3: python fund_live.py --plan")
+            lines.append(" • بررسی فایل state/fund_plan.json")
+        elif not lst["ok"]:
             lines.append(" • اجرای دستی اسکن شبانه: python queue_scan.py")
             lines.append(" • بررسی فایل state/candidates.csv")
         lines.append("")
@@ -159,12 +205,20 @@ def main() -> int:
     free = _free_balance(snap.get("broker") or {})
     blocked = _blocked(snap.get("broker") or {})
     lst = _validate_list()
-    ready = login_ok and free > MIN_FREE and lst["ok"]
+    fund = FC.fund_mode()
+    if fund:
+        snap["fund_orders"] = _fund_orders()
+    funded = free > MIN_FREE or bool((snap.get("fund_orders") or {}).get("sells"))
+    ready = login_ok and funded and lst["ok"]
 
     result = {"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
               "login_ok": login_ok, "free_balance": round(free, 0),
               "blocked": round(blocked, 0), "list_ok": lst["ok"],
               "rows": lst["rows"], "problems": lst["problems"], "ready": ready}
+    if fund:
+        result["strategy"] = "fund"
+        result["plan_at"] = lst.get("plan_at")
+        result["fund_orders"] = snap.get("fund_orders")
     OUT.write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
 
     stamp = datetime.now().strftime("%H:%M")

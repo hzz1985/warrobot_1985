@@ -41,6 +41,9 @@ PW = BASE / "pw"
 NODE = r"C:\Program Files\nodejs\node.exe"
 PY = sys.executable
 OUT = BASE / "state" / "rehearsal.json"
+# F3/War2 (Hark 2026-11-28): in fund mode steps 4/5/6/8 read state/fund_plan.json and
+# fund_orders.py --plan-only (the orders the bot would send) instead of the V3 candidates.csv.
+import fund_checks as FC  # noqa: E402
 
 
 def run(cmd: list[str], timeout: int = 900, cwd: Path | None = None,
@@ -63,6 +66,58 @@ def last_json(text: str) -> dict:
             except Exception:
                 continue
     return {}
+
+
+def _rehearse_v3_sell(add, sell_ref: dict) -> None:
+    """V3: sell form on the first non-افران holding of pnl.json (unchanged logic)."""
+    try:
+        import json as _j
+        pnl = _j.loads((BASE / "state" / "pnl.json").read_text(encoding="utf-8"))
+        pos = [p for p in pnl.get("positions", []) if p.get("symbol") != "افران"]
+        if pos:
+            p0 = pos[0]
+            sym = str(p0["symbol"])
+            try:
+                import tsetmc as api
+                isin = str((api.resolve(sym) or {}).get("isin") or "")
+            except Exception:
+                isin = ""
+            px = int(float(p0.get("price") or 0))
+            env = dict(os.environ, FLOW_DRY="1")
+            rc, out = run([NODE, str(PW / "flow.js"), sym, isin, "100", str(px)],
+                          cwd=PW, env=env, timeout=900)
+            d = last_json(out)
+            ok = (rc == 0 and d.get("price_ok")
+                  and "dry-run" in str(d.get("message") or ""))
+            add("۶ فرم فروش (بدون ارسال)", ok, f"{sym} price={px} field_ok={d.get('price_ok')}")
+            sell_ref.update({"symbol": sym, "price": px})
+        else:
+            add("۶ فرم فروش (بدون ارسال)", True, "no holding to rehearse")
+    except Exception as exc:
+        add("۶ فرم فروش (بدون ارسال)", False, str(exc)[:120])
+
+
+def _rehearse_fund_sell(fplan: dict, add, sell_ref: dict) -> None:
+    """F3/War2: the first sell fund_orders would send now (War2 stop, افران excess, rebalance), dry, through the
+    exact live call of fund_orders._flow (flow.js SYMBOL ISIN QTY PRICE 0 sell)."""
+    try:
+        sells = FC.sells_of(fplan)
+        if not sells:
+            add("۶ فرم فروش (بدون ارسال)", True, "no planned sell (stop / افران excess / rebalance)")
+            return
+        o = sells[0]
+        sym, px, sq = str(o["symbol"]), int(o.get("price") or 0), int(o.get("qty") or 0)
+        sisin = FC.resolve_isin(sym)
+        env = dict(os.environ, FLOW_DRY="1")
+        rc, out = run([NODE, str(PW / "flow.js"), sym, sisin, str(sq), str(px), "0", "sell"],
+                      cwd=PW, env=env, timeout=900)
+        d = last_json(out)
+        ok = (rc == 0 and d.get("price_ok") and "dry-run" in str(d.get("message") or ""))
+        add("۶ فرم فروش (بدون ارسال)", ok,
+            f"{sym} qty={sq} price={px} field_ok={d.get('price_ok')} msg={str(d.get('message') or '')[:60]}")
+        sell_ref.update({"symbol": sym, "price": px, "qty": sq, "reason": o.get("reason")})
+    except Exception as exc:
+        add("۶ فرم فروش (بدون ارسال)", False, str(exc)[:120])
 
 
 def main() -> int:
@@ -88,22 +143,50 @@ def main() -> int:
     add("۳ اسنپ‌شات قیمت و موجودی", rc == 0 and bool((snap.get("balance") or {}).get("account_balance")),
         f"symbols={snap.get('symbols')}")
 
+    FUND = FC.fund_mode()
+    po: dict = {}
+    fplan: dict = {}
+    if FUND:
+        po = FC.planned_orders()
+        fplan = po.get("plan") or {}
+
     # 4 candidates
-    try:
-        cand_file = BASE / "state" / "candidates.csv"
-        n_cand = max(0, len(cand_file.read_text(encoding="utf-8-sig").splitlines()) - 1)
-    except Exception:
-        n_cand = 0
-    add("۴ لیست کاندیداها", n_cand > 0, f"{n_cand} candidates")
+    if FUND:
+        ps = FC.plan_summary()
+        add("۴ برنامهٔ " + FC.label() + " (fund_plan.json)", ps["ok"],
+            f"{ps['n_targets']} targets · {ps['action']} · at={ps['at']}"
+            + (f" · {'; '.join(ps['problems'])}" if ps["problems"] else ""))
+    else:
+        try:
+            cand_file = BASE / "state" / "candidates.csv"
+            n_cand = max(0, len(cand_file.read_text(encoding="utf-8-sig").splitlines()) - 1)
+        except Exception:
+            n_cand = 0
+        add("۴ لیست کاندیداها", n_cand > 0, f"{n_cand} candidates")
 
     # 5 buy ticket (dry): bind + fill + verify, no click
     symbol, isin, price, qty = "", "", "0", "0"
+    if FUND:
+        buys = fplan.get("buys") or []
+        if buys:
+            o = buys[0]
+            symbol, price, qty = str(o.get("symbol") or ""), str(int(o.get("price") or 0)), str(int(o.get("qty") or 0))
+        else:
+            # no cash for a buy right now: prove the form on the first F3 target at its reference close
+            t = FC.targets()
+            if t and t[0]["close"] > 0:
+                symbol, price, qty = t[0]["symbol"], str(int(t[0]["close"])), "100"
+        isin = FC.resolve_isin(symbol) if symbol else ""
     try:
+        if FUND:
+            raise RuntimeError("fund mode: the V3 planner is not used")
         import order_candidates as oc
         plan = oc.main(dry=True) if False else None
     except Exception:
         plan = None
     try:
+        if FUND:
+            raise RuntimeError("fund mode: the V3 planner is not used")
         rc, out = run([PY, str(BASE / "order_candidates.py"), "--dry"])
         d = last_json(out)
         orders = d.get("orders") or []
@@ -113,7 +196,7 @@ def main() -> int:
             price, qty = str(int(o.get("price") or 0)), str(int(o.get("qty") or 0))
     except Exception:
         pass
-    if not (symbol and int(qty or 0) > 0):
+    if not FUND and not (symbol and int(qty or 0) > 0):
         # fallback candidate: prove the form path even if today's plan is empty
         try:
             import csv as _csv
@@ -143,40 +226,23 @@ def main() -> int:
 
     # 6 sell ticket (dry) on the first holding
     sell_ref = {}
-    try:
-        import json as _j
-        pnl = _j.loads((BASE / "state" / "pnl.json").read_text(encoding="utf-8"))
-        pos = [p for p in pnl.get("positions", []) if p.get("symbol") != "افران"]
-        if pos:
-            p0 = pos[0]
-            sym = str(p0["symbol"])
-            try:
-                import tsetmc as api
-                isin = str((api.resolve(sym) or {}).get("isin") or "")
-            except Exception:
-                isin = ""
-            px = int(float(p0.get("price") or 0))
-            env = dict(os.environ, FLOW_DRY="1")
-            rc, out = run([NODE, str(PW / "flow.js"), sym, isin, "100", str(px)],
-                          cwd=PW, env=env, timeout=900)
-            d = last_json(out)
-            ok = (rc == 0 and d.get("price_ok")
-                  and "dry-run" in str(d.get("message") or ""))
-            add("۶ فرم فروش (بدون ارسال)", ok, f"{sym} price={px} field_ok={d.get('price_ok')}")
-            sell_ref = {"symbol": sym, "price": px}
-        else:
-            add("۶ فرم فروش (بدون ارسال)", True, "no holding to rehearse")
-    except Exception as exc:
-        add("۶ فرم فروش (بدون ارسال)", False, str(exc)[:120])
+    if FUND:
+        _rehearse_fund_sell(fplan, add, sell_ref)
+    else:
+        _rehearse_v3_sell(add, sell_ref)
 
     # 7 open orders readable
     rc, out = run([NODE, str(PW / "open_orders.js")], cwd=PW)
     add("۷ خواندن سفارش‌های باز", rc == 0 and ('"orders"' in out), out.strip()[:120])
 
     # 8 plan dry-run
-    rc, out = run([PY, str(BASE / "order_candidates.py"), "--dry"])
-    d = last_json(out)
-    add("۸ برنامهٔ خرید (dry)", rc == 0, f"free={d.get('free_balance')} target={d.get('target_per_symbol')}")
+    if FUND:
+        add("۸ برنامهٔ سفارش " + FC.label() + " (plan-only)", bool(po.get("ok")),
+            FC.orders_summary(fplan) if fplan else f"rc={po.get('rc')} {po.get('err')}")
+    else:
+        rc, out = run([PY, str(BASE / "order_candidates.py"), "--dry"])
+        d = last_json(out)
+        add("۸ برنامهٔ خرید (dry)", rc == 0, f"free={d.get('free_balance')} target={d.get('target_per_symbol')}")
 
     failed = [r for r in rows if not r["ok"]]
     payload = {"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

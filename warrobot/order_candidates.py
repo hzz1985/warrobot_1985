@@ -270,7 +270,11 @@ def _bind_bad(symbol: str) -> bool:
 
 def submitted_today_symbols() -> set:
     """Symbols with a buy that this bot already got accepted today (idempotency)."""
-    today = datetime.now().strftime("%Y-%m-%d")      # orders_log "at" uses the same clock
+    # Hark fix 2026-11-29: the server clock is Pacific, so datetime.now() flips to the next date at
+    # 10:30 Tehran (00:00 PT) and the morning's accepted buys were forgotten -> possible duplicate buy.
+    # Use the Tehran day (at_tehran) when the row has it, the server date only for old rows without it.
+    today = datetime.now().strftime("%Y-%m-%d")
+    teh_today = (_tehran_str() or "")[:10]
     out = set()
     try:
         for line in LOG.read_text(encoding="utf-8").splitlines():
@@ -278,7 +282,9 @@ def submitted_today_symbols() -> set:
                 d = json.loads(line)
             except Exception:
                 continue
-            if str(d.get("at") or "")[:10] == today and d.get("submitted") and d.get("symbol") \
+            at_t = str(d.get("at_tehran") or "")[:10]
+            same_day = (at_t == teh_today) if (at_t and teh_today) else (str(d.get("at") or "")[:10] == today)
+            if same_day and d.get("submitted") and d.get("symbol") \
                     and str(d.get("side") or "buy") == "buy":
                 out.add(str(d["symbol"]))
     except Exception:
@@ -604,9 +610,11 @@ def execute(plan: dict, dry: bool = False, at_epoch_ms: int = 0, priority: bool 
                          bool(re.search(r"موفقیت", str(data.get("message") or ""))),
             "click_epoch_ms": data.get("click_epoch_ms"),
             "at_tehran": _tehran_str(),
+            "duplicate_guard": bool(data.get("duplicate_guard")),
         })
         if rec["submitted"]:
             already.add(sym)
+        if rec["submitted"] and not rec["duplicate_guard"]:   # an order found already at the broker was journaled before
             try:
                 import trade_journal as _tj
                 _tj.record_buy(sym, rec.get("qty"), rec.get("price"), fee=0.0,

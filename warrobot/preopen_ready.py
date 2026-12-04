@@ -39,6 +39,9 @@ PW = BASE / "pw"
 NODE = r"C:\Program Files\nodejs\node.exe"
 PY = sys.executable
 OUT = BASE / "state" / "preopen_ready.json"
+# F3/War2 (Hark 2026-11-28): in fund mode check 4 reads the F3 plan targets (state/fund_plan.json; the price is
+# prices.json, else the plan's reference close) and a planned افران-excess / War2-stop sale counts as funding.
+import fund_checks as FC  # noqa: E402
 MAX_LOGIN_ATTEMPTS = 5
 RETRY_DELAY = 15
 
@@ -116,10 +119,14 @@ def main() -> int:
         f"balance={(snap.get('balance') or {}).get('account_balance')}")
 
     # 4) candidate closing prices present and fresh
+    fund = FC.fund_mode()
     try:
-        import csv as _csv
-        with (BASE / "state" / "candidates.csv").open(encoding="utf-8-sig") as fh:
-            cands = list(_csv.DictReader(fh))
+        if fund:
+            cands = FC.targets()
+        else:
+            import csv as _csv
+            with (BASE / "state" / "candidates.csv").open(encoding="utf-8-sig") as fh:
+                cands = list(_csv.DictReader(fh))
     except Exception:
         cands = []
     try:
@@ -130,14 +137,23 @@ def main() -> int:
     for c in cands:
         sym = str(c.get("symbol") or "")
         px = (prices.get(sym) or {}).get("close") or 0
+        if fund and float(px or 0) <= 0:
+            px = c.get("close") or 0          # the plan's reference close (last session)
         if not sym or float(px or 0) <= 0:
             missing.append(sym or "?")
-    add("قیمت پایانی کاندیداهای خرید", len(cands) > 0 and not missing,
+    add(("قیمت پایانی نمادهای هدف " + FC.label()) if fund else "قیمت پایانی کاندیداهای خرید",
+        len(cands) > 0 and not missing,
         f"{len(cands) - len(missing)}/{len(cands)}" + (f" · بدون قیمت: {missing[:5]}" if missing else ""))
 
     # 5) buying power
     bal = (snap.get("balance") or {}).get("account_balance") or 0
-    add("قدرت خرید > ۵ میلیون ریال", float(bal or 0) > 5_000_000, f"{bal}")
+    if fund:
+        po = FC.planned_orders(timeout=300)
+        sells = [(x.get("symbol"), x.get("qty")) for x in FC.sells_of(po.get("plan") or {})]
+        add("قدرت خرید > ۵ میلیون ریال یا فروش برنامه‌ریزی‌شده (افران/حد ضرر)",
+            float(bal or 0) > 5_000_000 or bool(sells), f"{bal} · sells={sells}")
+    else:
+        add("قدرت خرید > ۵ میلیون ریال", float(bal or 0) > 5_000_000, f"{bal}")
 
     failed = [c for c in checks if not c["ok"]]
     payload = {"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
