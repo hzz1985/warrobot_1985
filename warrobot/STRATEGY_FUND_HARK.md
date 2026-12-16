@@ -81,6 +81,24 @@ Code: `war2_stop.py` (stop math + state), `strategy_fund.py` (rank/select), `fun
 - Live data is rahavard365 EPS/ROE (+ Codal when available); a data gap makes the plan "hold" (no trades).
 - Small account: per-name size is ~150 M rial today, so fees and tick sizes matter more than in the backtest.
 
+## Idle-cash sleeve (owner-approved 2026-12-16, `idle_cash.py`)
+War2 is unchanged. Cash War2 will not use before its next 21-session rebalance (stop-loss sale money, unused cash,
+and - owner decision 2026-12-16 - the money of a manual افران sale) is parked in the 5 most liquid fixed-income
+ETFs (top 5 of `idle_cash_funds.json` by 60-session traded value, re-ranked from TSETMC on every rebalance night;
+افران never), equal parts, only in a fund_orders run where War2 itself neither trades nor waits for cash, only
+when the rebalance is more than `min_sessions_left` (3) sessions away, only with a fresh broker snapshot, at most
+one sleeve buy per day. Everything the sleeve owns is sold `sell_before_sessions` (2) sessions before the
+rebalance (and at the rebalance run itself), or partly earlier when War2 waits for cash. Fixed-income ETF sales
+settle T+1, so the money is ready on rebalance day. Sleeve funds are never War2 positions (no stop, no rank, no
+rebalance sell, not in the afran / per-name sizing except as cash). Research: `reports/hark_idle_cash/SUMMARY.md`
+(real ETF data: about +2-3 pp per period vs idle cash).
+Shadow (paper only, no order): «صندوق هم وزن when the TSETMC total index closes above its 50-session average,
+else the fixed-income basket», signal at the close, switch at the next close with fees; one row per session in
+`state/idle_shadow.csv`, state in `state/idle_shadow_state.json`, 1 bn rial notional from 2026-12-16.
+Config: `strategy.idle_cash = {enabled, n_funds: 5, funds: "auto", min_amount_rial: 1e8, min_order_rial: 2e7,
+buffer_rial: 2e7, buffer_pct: 0.01, min_sessions_left: 3, sell_before_sessions: 2, snapshot_max_age_min: 30,
+shadow: true}`. Off: `enabled=false`. Rollback: `backups\pre_idlecash_<stamp>\rollback.ps1`.
+
 ## Config (`config.json` -> `strategy`)
 `version: "fund"` (keeps the v2/v3 exit numbers for the legacy position), `v3.enabled: false` (archived,
 `archive/v3_20261126/`), `fund: {enabled: true, mode: "replace", live_orders: true, manage_afran: true,
