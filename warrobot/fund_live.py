@@ -149,7 +149,9 @@ def _war2(plan: dict, st: dict, uni: dict, H: dict, sessions: list, w2cfg: dict,
     ins_of = {FL.norm(sym): ins for ins, sym in uni.items()}
     _, pos = (fetch.get("positions") or FL.positions_snapshot)()
     leg = FL.legacy_v3(set(pos)) if pos else FL.legacy_v3(set())
-    fund = {s: p for s, p in pos.items() if s not in SF.MANUAL_ONLY and s not in W2.MANUAL_ONLY and s not in leg}
+    idle = FL.idle_symbols()          # idle-cash sleeve funds are never judged by the War2 stop
+    fund = {s: p for s, p in pos.items() if s not in SF.MANUAL_ONLY and s not in W2.MANUAL_ONLY and s not in leg
+            and s not in idle}
     w = W2.w2_state(st)
     basis = W2.update_basis(w["basis"], fund, sess)
     pend = W2.pending(st)
@@ -379,6 +381,14 @@ def main(argv: list[str]) -> int:
         log("fund_plan", action=plan["action"], buys=[b["symbol"] for b in plan["buys"]],
             sells=[s["symbol"] for s in plan["sells"]], notes=plan["notes"],
             war2_stops=[(x["symbol"], x["status"]) for x in plan.get("stops") or []])
+        # Hark 2026-12-16: idle-cash sleeve fund selection (rebalance nights) + paper shadow; after the plan is
+        # written, never changes it, never orders, never raises
+        try:
+            import idle_cash as _ic
+            if Path(PLAN).resolve() == (_ic.STATE / "fund_plan.json").resolve():   # the live plan only (not tests)
+                log("idle_cash_nightly", **_ic.nightly(plan))
+        except Exception as exc:
+            log("idle_cash_nightly_error", error=str(exc)[:200])
     else:
         print(json.dumps({"out": str(out), "action": plan["action"], "stops": plan.get("stops"),
                           "stopped_this_cycle": plan.get("stopped_this_cycle"), "notes": plan["notes"][:10]},

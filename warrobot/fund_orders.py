@@ -28,6 +28,10 @@ War2 stop (war2_stop.py, strategy.fund.stop_fixed_pct > 0): stop sales go FIRST 
   longer shows the name; our own open stop order above the current limit for >= 10 min is cancelled (re-placed
   next run).  A stopped name is never bought / topped up again in the same cycle, and its slot's money stays in
   cash (spendable cash is reduced by one per-name budget for each sold stop of the cycle).
+Idle-cash sleeve (idle_cash.py, strategy.idle_cash, Hark 2026-12-16): after War2's own decision, cash War2 will
+  not use before the next rebalance is parked in the most liquid fixed-income ETFs (only in a run where War2 is
+  quiet) and sold again sell_before_sessions before the rebalance, at the rebalance itself, or when War2 waits
+  for cash.  Sleeve sells go after War2's sells, sleeve buys last.  Sleeve funds are never War2 positions.
 Guards: MANUAL_ONLY (خساپا; افران except the excess sale) and legacy V3 names are never traded here.
 Live buys go through order_candidates.execute (orders_log.jsonl, trade journal, idempotency).
 Every decision is logged to state/fund_orders.jsonl; the last run to state/fund_run.json.
@@ -611,6 +615,60 @@ def war2_reprice(open_orders: list, now: float | None = None) -> list:
     return stale
 
 
+# ------------------------------------------------------------------ idle-cash sleeve (idle_cash.py)
+IDLE_REASONS = ("idle_cash_buy", "idle_cash_sell")
+
+
+def idle_activity_today() -> dict:
+    """{"buy": symbols, "sell": symbols} with a live sleeve order sent today (Tehran day)."""
+    day, out = tehran_day(), {"buy": set(), "sell": set()}
+    for r in _jsonl(OLOG):
+        if str(r.get("at_tehran") or "")[:10] == day and r.get("event") == "order" and \
+                r.get("reason") in IDLE_REASONS and r.get("submitted") and not r.get("dry"):
+            out["buy" if r["reason"] == "idle_cash_buy" else "sell"].add(FL.norm(r.get("symbol")))
+    return out
+
+
+def idle_decide(p: dict, cash: float, open_orders: list, persist: bool) -> dict | None:
+    """the sleeve's decision for this run (never raises; None = sleeve unavailable)."""
+    try:
+        import idle_cash as IC
+        if Path(STATE).resolve() != Path(IC.STATE).resolve():   # a test sandbox for War2 only: never touch the live
+            return None                                         # sleeve state from there
+        icfg = IC.config(BASE / "config.json")
+        _, cfg = SF.load_config(BASE / "config.json")
+        _, plan, _ = current_target()
+        snap_at, snap = FL.positions_snapshot()
+        day = tehran_day()
+        st = IC.sync_owned(snap, day) if (persist and snap) else IC.load_state()
+        return IC.decide(p, cash, plan, snap_at, snap, open_orders, day, idle_activity_today(), plan_is_fresh(plan),
+                         int(getattr(cfg, "rebalance_sessions", 21) or 21), icfg, st, halted_fn=_halt_state)
+    except Exception as exc:
+        _log({"event": "idle_cash_error", "error": str(exc)[:200]})
+        return None
+
+
+def _send_idle(o: dict, dry: bool) -> dict:
+    """one sleeve order (fixed-income ETF) through flow.js; logged in fund_orders.jsonl only (no stock journal)."""
+    isin = o.get("isin") or _isin(o["symbol"])
+    if not isin:
+        rec = {"event": "order", "dry": dry, **o, "message": "isin_not_found", "submitted": False}
+        _log(rec); return rec
+    data = _flow(o["symbol"], isin, o["qty"], o["price"], o["side"], dry)
+    sub = bool(data.get("submitted")) and not dry
+    rec = {"event": "order", "dry": dry, **o, "isin": isin, "message": data.get("message"), "submitted": sub,
+           "orderid": data.get("placed_orderid"), "flow_qty": data.get("qty"),
+           "duplicate_guard": bool(data.get("duplicate_guard"))}
+    _log(rec)
+    if sub and not data.get("duplicate_guard"):
+        try:
+            import idle_cash as IC
+            IC.record_order(FL.norm(o["symbol"]), o["side"], float(data.get("qty") or o["qty"]), True, tehran_day())
+        except Exception as exc:
+            _log({"event": "idle_cash_error", "error": "record_order: " + str(exc)[:160]})
+    return rec
+
+
 # ------------------------------------------------------------------ run
 def run(dry: bool = False, force: bool = False, plan_only: bool = False) -> dict:
     fc = FL.fund_config()
@@ -631,6 +689,7 @@ def run(dry: bool = False, force: bool = False, plan_only: bool = False) -> dict
     if plan_only:
         p = plan_now(FL.cash_snapshot(), [], simulate_afran_sale=True)
         report["plan"] = p
+        report["idle_cash"] = idle_decide(p, FL.cash_snapshot(), [], persist=False)
         print(json.dumps(report, ensure_ascii=False, indent=1, default=str))
         return report
     try:
@@ -652,11 +711,23 @@ def run(dry: bool = False, force: bool = False, plan_only: bool = False) -> dict
               "skipped_halted": [x["symbol"] for x in p.get("skipped_halted") or []]})
         for x in p.get("skipped_halted") or []:
             _log({"event": "skipped_halted", "dry": dry, "side": "buy", **x})
+        ic = idle_decide(p, cash, oo, persist=not dry)
+        ic_on = bool(ic and ic.get("enabled"))
+        if ic is not None:
+            report["idle_cash"] = ic
+            _log({"event": "idle_cash_plan", "dry": dry, "enabled": ic_on, "phase": ic.get("phase"),
+                  "sessions_left": ic.get("sessions_left"), "idle": ic.get("idle"), "owned": ic.get("owned"),
+                  "sells": [(x["symbol"], x["qty"], x["price"]) for x in ic.get("sells") or []],
+                  "buys": [(x["symbol"], x["qty"], x["price"]) for x in ic.get("buys") or []],
+                  "notes": (ic.get("notes") or [])[:6]})
         results = []
         if p.get("war2", {}).get("active"):
             report["war2_reprice"] = [] if dry else war2_reprice(oo)
         for o in p.get("stop_sells", []) + ([p["afran_sell"]] if p["afran_sell"] else []) + p["sells"]:
             results.append(_send_sell(o, dry))
+        if ic is not None and (ic_on or ic.get("owned")):   # sleeve sells after War2's own sells; with the sleeve
+            for o in ic.get("sells") or []:                   # switched off, units it still owns are wound down
+                results.append(_send_idle(o, dry))
         if not dry and p.get("war2", {}).get("active"):
             war2_persist(p, results)
         if not dry and any(r.get("submitted") for r in results):
@@ -674,6 +745,10 @@ def run(dry: bool = False, force: bool = False, plan_only: bool = False) -> dict
             buys = p["buys"]
         for b in buys:
             results.append(_send_buy(b, dry))
+        if ic_on and ic.get("phase") == "buy" and not buys and not any(
+                r.get("submitted") for r in results):     # only when War2 stayed quiet in this run
+            for o in ic.get("buys") or []:
+                results.append(_send_idle(o, dry))
         if not dry and p["new_rebalance"]:
             _, plan, _ = current_target()
             commit_rebalance(plan)

@@ -50,10 +50,15 @@ wherever they disagree about the strategy.
 | `exit_engine.py` | judges ONLY legacy V3 positions in fund mode |
 | `rebalance.py` | 10:00 rotation disabled in fund mode (no more `cancel_all`) |
 | `sell_monitor.py` | never touches F3 / افران / خساپا in fund mode |
-| `tests/test_strategy_fund.py`, `tests/test_war2.py` | unit tests (`python -m unittest tests.test_strategy_fund tests.test_war2`) |
+| `idle_cash.py` | idle-cash sleeve (Hark 2026-12-16): War2's idle cash -> 5 most liquid fixed-income ETFs, sold 2 sessions before the rebalance; sleeve funds are never War2 positions; also the paper shadow «هم وزن if index > MA50 else fixed income» (`state/idle_shadow.csv`). Called by `fund_orders.py` (decision + orders) and `fund_live.py --plan` (fund selection on rebalance nights + shadow) |
+| `tests/test_strategy_fund.py`, `tests/test_war2.py`, `tests/test_idle_cash.py` | unit tests (`python -m unittest tests.test_strategy_fund tests.test_war2 tests.test_idle_cash`) |
 Logs: `state/fund_orders.jsonl`, `state/fund_run.json`, `state/fund_log.jsonl`, `state/orders_log.jsonl`.
 Kill switch without rollback: `config.json strategy.fund.live_orders=false` (fund orders become FLOW_DRY rehearsals).
 Stop off without rollback: `strategy.fund.stop_fixed_pct=0` (pure F3; pending stops are no longer sent).
+Idle-cash sleeve off without rollback: `strategy.idle_cash.enabled=false` (decision still logged as `idle_cash_plan`
+in `state/fund_orders.jsonl`, no sleeve order). Sleeve state: `state/idle_cash_state.json` (selected funds, owned
+units), log `state/idle_cash.jsonl`. Never move افران / خساپا into the sleeve; sleeve orders use reason
+`idle_cash_buy` / `idle_cash_sell`.
 
 ## 4. Safety rules for every agent (no exceptions)
 1. **Before any change**: full backup to `backups\<name>_<timestamp>` + a `rollback.ps1` that restores it exactly.

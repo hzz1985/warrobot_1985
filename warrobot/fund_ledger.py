@@ -28,8 +28,10 @@ Capital (manage_afran, replace mode):
   with the V3 exits (9 % stop, 15-session time exit).  Once the broker no longer shows a legacy symbol it
   leaves the list by itself, so the fund may buy that symbol later and it is then a fund position.
 
-Ownership in replace mode: every broker position that is not MANUAL_ONLY and not legacy V3 is a fund
-position (the bot is the only automatic buyer).  The old ledger file state/fund_positions.json is still
+Ownership in replace mode: every broker position that is not MANUAL_ONLY, not legacy V3 and not an idle-cash
+sleeve fund (idle_cash.universe_symbols(), Hark 2026-12-16) is a fund position (the bot is the only automatic
+buyer).  Sleeve funds are never War2 positions: their value is counted as cash in the total (capital()["idle"]),
+so War2's per-name budget and the افران target are the same as with the money in cash.  The old ledger file state/fund_positions.json is still
 read in alongside mode / when the fund is disabled (a config typo can never make V3 dump fund holdings).
 """
 from __future__ import annotations
@@ -228,6 +230,15 @@ def broker_snapshot() -> tuple[float, dict, dict]:
 
 
 # ------------------------------------------------------------------ ownership
+def idle_symbols() -> set:
+    """idle-cash sleeve funds (fixed-income ETFs, idle_cash.py): never War2 positions. Fail-safe: empty set."""
+    try:
+        import idle_cash as _ic
+        return {norm(s) for s in _ic.universe_symbols()} - MANUAL_ONLY
+    except Exception:
+        return set()
+
+
 def legacy_v3(held: set | None = None) -> set:
     """V3 positions still open since the switch (exit_engine owns them). Without a snapshot: the full list."""
     lst = {norm(s) for s in (load_state().get("legacy_v3") or [])}
@@ -243,7 +254,8 @@ def fund_symbols() -> list[str]:
     if replace_active():
         _, pos = positions_snapshot()
         leg = legacy_v3(set(pos))
-        return sorted(s for s in pos if s not in MANUAL_ONLY and s not in leg)
+        idle = idle_symbols()
+        return sorted(s for s in pos if s not in MANUAL_ONLY and s not in leg and s not in idle)
     return [s for s, p in load().items() if float(p.get("qty") or 0) > 0 and s not in MANUAL_ONLY]
 
 
@@ -256,7 +268,7 @@ def fund_qty(sym: str) -> int:
 
 def v3_excluded() -> set:
     """symbols V3 must ignore (never judge for exits, never top up, never count): fund positions + MANUAL_ONLY."""
-    return set(fund_symbols()) | MANUAL_ONLY
+    return set(fund_symbols()) | MANUAL_ONLY | (idle_symbols() if raw_fund_enabled() else set())
 
 
 def v3_disabled_in_config() -> bool:
@@ -295,16 +307,21 @@ def capital(cash: float | None = None, pending_buys_rial: float = 0.0) -> dict:
     cash = cash_snapshot() if cash is None else float(cash)
     leg = legacy_v3(set(pos))
     af = pos.get(AFRAN) or {}
-    fund = {s: p["value"] for s, p in pos.items() if s not in MANUAL_ONLY and s not in leg} \
+    isyms = idle_symbols()
+    idle = {s: float(p["value"]) for s, p in pos.items() if s in isyms and s not in MANUAL_ONLY and s not in leg}
+    fund = {s: p["value"] for s, p in pos.items() if s not in MANUAL_ONLY and s not in leg and s not in idle} \
         if fc["mode"] == "replace" else {s: (pos.get(s) or {}).get("value", 0.0) for s in fund_symbols()}
     afran_value = float(af.get("value") or 0) if fc["manage_afran"] else 0.0
-    total = max(0.0, cash) + afran_value + sum(fund.values()) + max(0.0, pending_buys_rial)
+    # idle-cash sleeve value counts as cash (replace mode), never as a War2 holding
+    idle_value = sum(idle.values()) if fc["mode"] == "replace" else 0.0
+    total = max(0.0, cash) + idle_value + afran_value + sum(fund.values()) + max(0.0, pending_buys_rial)
     share = fc["afran_share"] if fc["manage_afran"] else 0.0
     stock_budget = total * (1.0 - share) * fc["capital_share"]
     return {"at": at, "cash": round(cash, 0), "afran_qty": float(af.get("qty") or 0),
             "afran_price": float(af.get("price") or 0), "afran_value": round(afran_value, 0),
             "fund": {s: round(v, 0) for s, v in fund.items()}, "fund_value": round(sum(fund.values()), 0),
             "pending_buys": round(pending_buys_rial, 0), "legacy_v3": sorted(leg),
+            "idle": {s: round(v, 0) for s, v in idle.items()}, "idle_value": round(idle_value, 0),
             "legacy_value": round(sum((pos.get(s) or {}).get("value", 0) for s in leg), 0),
             "total": round(total, 0), "afran_target": round(total * share, 0),
             "stock_budget": round(stock_budget, 0)}
